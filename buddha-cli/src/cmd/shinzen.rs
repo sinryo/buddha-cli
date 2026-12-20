@@ -383,6 +383,28 @@ pub fn shinzen_fetch(args: &crate::Commands) -> anyhow::Result<()> {
                 .as_ref()
                 .map(|b| shinzen_preferred_citation(b, work.as_ref()));
             let work_view = work.as_ref().map(shinzen_work_agent_view);
+            let vol_meta = matched
+                .and_then(|entry| entry.meta.as_ref())
+                .and_then(|m| m.get("volume"))
+                .cloned()
+                .or_else(|| biblio.as_ref().map(|b| b.volume.clone()));
+            let page_meta = matched
+                .and_then(|entry| entry.meta.as_ref())
+                .and_then(|m| m.get("page"))
+                .cloned()
+                .or_else(|| biblio.as_ref().map(|b| b.page.clone()));
+            let raw_img = matched
+                .and_then(|entry| entry.meta.as_ref())
+                .and_then(|m| m.get("imagePath"))
+                .cloned()
+                .or_else(|| extract_shinzen_graphic_url(&xml));
+            let (resolved_img, img_available) =
+                buddha_core::path_resolver::resolve_shinzen_page_image(
+                    raw_img.as_deref(),
+                    vol_meta.as_deref(),
+                    page_meta.as_deref(),
+                    false,
+                );
             let mut meta = serde_json::json!({
                 "totalLength": total_chars,
                 "returnedStart": returned_start,
@@ -396,13 +418,10 @@ pub fn shinzen_fetch(args: &crate::Commands) -> anyhow::Result<()> {
                 "work": work_view,
                 "preferredCitation": preferred_citation,
                 "resolvedFromWork": resolved_from_work,
-                "volume": matched.and_then(|entry| entry.meta.as_ref()).and_then(|m| m.get("volume")).cloned(),
-                "page": matched.and_then(|entry| entry.meta.as_ref()).and_then(|m| m.get("page")).cloned(),
-                "imagePath": matched
-                    .and_then(|entry| entry.meta.as_ref())
-                    .and_then(|m| m.get("imagePath"))
-                    .cloned()
-                    .or_else(|| extract_shinzen_graphic_url(&xml)),
+                "volume": vol_meta,
+                "page": page_meta,
+                "imagePath": resolved_img,
+                "imageAvailable": img_available,
                 "lineNumber": line_number,
                 "highlighted": if highlighted > 0 { Some(highlighted) } else { None::<usize> },
                 "highlightPositions": if !hl_positions.is_empty() {

@@ -301,6 +301,14 @@ pub fn shoku_shinzen_fetch(args: &crate::Commands) -> anyhow::Result<()> {
                 _ => None,
             };
             let work_view = work.as_ref().map(shinzen_work_agent_view);
+            let raw_img = extract_shinzen_graphic_url(&xml);
+            let (resolved_img, img_available) =
+                buddha_core::path_resolver::resolve_shinzen_page_image(
+                    raw_img.as_deref(),
+                    matched.2.as_deref(),
+                    matched.3.as_deref(),
+                    true,
+                );
             let mut meta = serde_json::json!({
                 "totalLength": total_chars,
                 "returnedStart": returned_start,
@@ -315,7 +323,8 @@ pub fn shoku_shinzen_fetch(args: &crate::Commands) -> anyhow::Result<()> {
                 "resolvedFromWork": resolved_from_work,
                 "volume": matched.2,
                 "page": matched.3,
-                "imagePath": extract_shinzen_graphic_url(&xml),
+                "imagePath": resolved_img,
+                "imageAvailable": img_available,
                 "lineNumber": line_number,
                 "highlighted": if highlighted > 0 { Some(highlighted) } else { None::<usize> },
                 "highlightPositions": if !hl_positions.is_empty() {

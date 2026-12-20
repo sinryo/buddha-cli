@@ -358,6 +358,11 @@ pub(crate) fn print_text_fetch(meta: &serde_json::Value, body: &str) {
         head.push_str(&format!("  [{} {}]", work, conf));
     }
     println!("# {}", head.trim());
+    if meta.get("imageAvailable").and_then(|v| v.as_bool()) == Some(true) {
+        if let Some(img) = meta.get("imagePath").and_then(|v| v.as_str()) {
+            println!("# image: {}", img);
+        }
+    }
     println!("{}", body);
     if let Some(obj) = meta.as_object() {
         print_text_continuation(obj);

@@ -29,6 +29,9 @@ impl Corpus {
                 .unwrap_or_else(|_| env!("CARGO_BIN_EXE_buddha").into()),
         )
         .env("BUDDHA_DIR", &self.0)
+        .env_remove("BUDDHA_SHINZEN_DIR")
+        .env_remove("BUDDHA_SHOKU_SHINZEN_DIR")
+        .env_remove("BUDDHA_RESEARCH_DIR")
         .args(args)
         .output()
         .unwrap()
@@ -74,7 +77,7 @@ fn all_search_groups_hits_skips_absent_corpora_and_bounds_total() {
     ]);
     assert_eq!(
         all["result"]["_meta"]["skipped"].as_array().unwrap().len(),
-        5
+        6
     );
     assert_eq!(
         all["result"]["_meta"]["corpora"]
@@ -430,7 +433,7 @@ fn latin_selection_batch_default_and_locator_continuation() {
     let v = c.json(&["search", "dharmaḥ", "--source", "local", "--json"]);
     let m = &v["result"]["_meta"];
     assert_eq!(m["corpora"].as_array().unwrap().len(), 2);
-    assert_eq!(m["skipped"].as_array().unwrap().len(), 2);
+    assert_eq!(m["skipped"].as_array().unwrap().len(), 3);
     for g in m["corpora"].as_array().unwrap() {
         assert_eq!(g["totalFilesMatched"], 1);
     }
@@ -504,6 +507,7 @@ fn release_search_schema_lists_individual_sources() {
         "muktabodha",
         "shinzen",
         "shoku_shinzen",
+        "research",
     ] {
         assert!(help.contains(source), "missing {source}: {help}");
         let schema = c.json(&["schema", "--command", "search", "--json"]);
@@ -526,4 +530,62 @@ fn release_locator_out_of_range_is_invalid_argument() {
         .as_str()
         .unwrap()
         .contains("invalid argument"));
+}
+
+#[test]
+fn research_corpus_supports_symlink_search_title_and_fetch() {
+    use std::os::unix::fs::symlink;
+    let c = Corpus::new();
+    let ext_root = c.0.join("external_oeaw");
+    fs::create_dir_all(ext_root.join("east")).unwrap();
+    fs::create_dir_all(ext_root.join("monographs")).unwrap();
+    fs::write(
+        ext_root.join("east/east_index.md"),
+        "# EAST Index\nDharmakirti Pramana commentary by Prajnakaragupta.\n",
+    )
+    .unwrap();
+    fs::write(
+        ext_root.join("monographs/STTAR_sample.txt"),
+        "Line 1 intro\nLine 2 Dharmakirti Hetubindu critical edition\n",
+    )
+    .unwrap();
+    fs::create_dir_all(c.0.join("RESEARCH")).unwrap();
+    symlink(&ext_root, c.0.join("RESEARCH/OEAW")).unwrap();
+
+    let idx_out = c.run(&["research-index"]);
+    assert!(
+        idx_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+
+    let title_hits = c.json(&["research-title-search", "--query", "EAST Index", "--json"]);
+    assert!(title_hits["count"].as_u64().unwrap() >= 1);
+
+    let search_hits = c.json(&[
+        "research-search",
+        "--query",
+        "Prajnakaragupta",
+        "--collection",
+        "oeaw",
+        "--json",
+    ]);
+    assert_eq!(search_hits["result"]["_meta"]["totalFilesMatched"], 1);
+    assert_eq!(
+        search_hits["result"]["_meta"]["results"][0]["file_id"],
+        "RS:OEAW/east/east_index"
+    );
+
+    let fetched = c.json(&["fetch", "RS:OEAW/east/east_index:2", "--json"]);
+    let res = &fetched["result"]["_meta"]["results"][0];
+    assert_eq!(res["status"], "ok");
+    assert_eq!(res["source"], "research");
+    assert!(res["text"].as_str().unwrap().contains("Prajnakaragupta"));
+
+    let uni = c.json(&["search", "--query", "Hetubindu", "--source", "research", "--json"]);
+    assert_eq!(uni["result"]["_meta"]["totalFilesMatched"], 1);
+    assert_eq!(
+        uni["result"]["_meta"]["results"][0]["file_id"],
+        "RS:OEAW/monographs/STTAR_sample"
+    );
 }

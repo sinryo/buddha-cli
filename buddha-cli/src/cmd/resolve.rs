@@ -1,8 +1,8 @@
 use crate::{
     best_match, best_match_gretil, load_or_build_cbeta_index_cli, load_or_build_gretil_index_cli,
-    load_or_build_muktabodha_index_cli, load_or_build_sarit_index_cli,
-    load_or_build_shinzen_index_cli, load_or_build_shoku_shinzen_index_cli,
-    load_or_build_tipitaka_index_cli, ScoredHit,
+    load_or_build_muktabodha_index_cli, load_or_build_research_index_cli,
+    load_or_build_sarit_index_cli, load_or_build_shinzen_index_cli,
+    load_or_build_shoku_shinzen_index_cli, load_or_build_tipitaka_index_cli, ScoredHit,
 };
 use buddha_core::{
     find_shinzen_work_by_id, search_shinzen_work_catalog, shinzen_work_start_fetch_id,
@@ -246,6 +246,7 @@ pub(crate) fn resolve(
         "muktabodha".into(),
         "shinzen".into(),
         "shoku_shinzen".into(),
+        "research".into(),
     ];
     let sources = if sources.is_empty() {
         &default_sources
@@ -499,6 +500,7 @@ pub(crate) fn resolve(
         let do_muktabodha = sources.iter().any(|s| s == "muktabodha");
         let do_shinzen = sources.iter().any(|s| s == "shinzen");
         let do_shoku_shinzen = sources.iter().any(|s| s == "shoku_shinzen");
+        let do_research = sources.iter().any(|s| s == "research");
 
         std::thread::scope(|scope| {
             let h_cbeta = if do_cbeta {
@@ -633,6 +635,22 @@ pub(crate) fn resolve(
             } else {
                 None
             };
+            let h_research = if do_research && buddha_core::path_resolver::research_root().is_dir() {
+                Some(scope.spawn(|| {
+                    let idx = load_or_build_research_index_cli();
+                    resolve_title_candidates(
+                        "research",
+                        &idx,
+                        q,
+                        limit_per_source,
+                        min_score,
+                        prefer_source,
+                        false,
+                    )
+                }))
+            } else {
+                None
+            };
 
             for h in [
                 h_cbeta,
@@ -642,6 +660,7 @@ pub(crate) fn resolve(
                 h_muktabodha,
                 h_shinzen,
                 h_shoku_shinzen,
+                h_research,
             ] {
                 if let Some(handle) = h {
                     cands_scored.extend(handle.join().unwrap_or_default());

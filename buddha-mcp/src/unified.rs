@@ -199,6 +199,7 @@ pub fn validate_unified_call(id: &Value, name: &str, args: &Value) -> Option<Val
         "muktabodha",
         "shinzen",
         "shoku_shinzen",
+        "research",
     ];
     const SEARCH_SOURCES: &[&str] = &[
         "all",
@@ -210,6 +211,7 @@ pub fn validate_unified_call(id: &Value, name: &str, args: &Value) -> Option<Val
         "muktabodha",
         "shinzen",
         "shoku_shinzen",
+        "research",
         "sat",
         "jozen",
     ];
@@ -417,7 +419,7 @@ pub fn unified_tools_list() -> Vec<Value> {
                 "properties": {
                     "source": {
                         "type": "string",
-                        "enum": ["all", "local", "cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "sat", "jozen"],
+                        "enum": ["all", "local", "cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "research", "sat", "jozen"],
                         "description": "Omitted or local: script-selected local corpora; all: every installed local corpus."
                     },
                     "query": {"type": "string", "minLength": 1, "description": "Phrase or regex. Plain text crosses lines/markup/variants."},
@@ -449,7 +451,7 @@ pub fn unified_tools_list() -> Vec<Value> {
                 "properties": {
                     "source": {
                         "type": "string",
-                        "enum": ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen"],
+                        "enum": ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "research"],
                         "description": "Corpus to search. Required."
                     },
                     "query": {"type": "string", "minLength": 1, "description": "Title to search."},
@@ -491,7 +493,7 @@ pub fn unified_tools_list() -> Vec<Value> {
                 "properties": {
                     "source": {
                         "type": "string",
-                        "enum": ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "sat", "jozen"],
+                        "enum": ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "research", "sat", "jozen"],
                         "description": "Corpus. Auto-detected from id if omitted."
                     },
                     "id": {"type": "string", "minLength": 1, "description": "Text/page/work ID. Prefer this over query."},
@@ -589,10 +591,10 @@ pub fn unified_tools_list() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "minLength": 1, "description": "User query (title/alias/author/ID). Examples: '法華経', 'T0262', 'SKZW0001'."},
-                    "sources": {"type": "array", "items": {"type": "string", "enum": ["cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen"]}, "description": "Search scope."},
+                    "sources": {"type": "array", "items": {"type": "string", "enum": ["cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","research"]}, "description": "Search scope."},
                     "limitPerSource": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5, "description": "Max candidates per source."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 10, "description": "Max total candidates."},
-                    "preferSource": {"type": "string", "enum": ["cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen"], "description": "Optional ranking bias."},
+                    "preferSource": {"type": "string", "enum": ["cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","research"], "description": "Optional ranking bias."},
                     "minScore": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.1, "description": "Filter threshold."}
                 },
                 "required": ["query"]
@@ -715,12 +717,13 @@ fn dispatch_search(source: &str, args: &Value) -> (String, Value) {
         "muktabodha" => "muktabodha_search",
         "shinzen" => "shinzen_search",
         "shoku_shinzen" => "shoku_shinzen_search",
+        "research" => "research_search",
         "sat" => "sat_search",
         "jozen" => "jozen_search",
         _ => {
             return (
                 "_error".to_string(),
-                json!({"message": format!("Unknown source for search: '{}'. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen, sat, jozen.", source)}),
+                json!({"message": format!("Unknown source for search: '{}'. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen, research, sat, jozen.", source)}),
             )
         }
     };
@@ -738,10 +741,11 @@ fn dispatch_title_search(source: &str, args: &Value) -> (String, Value) {
         "muktabodha" => "muktabodha_title_search",
         "shinzen" => "shinzen_title_search",
         "shoku_shinzen" => "shoku_shinzen_title_search",
+        "research" => "research_title_search",
         _ => {
             return (
                 "_error".to_string(),
-                json!({"message": format!("Unknown source for title_search: '{}'. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen.", source)}),
+                json!({"message": format!("Unknown source for title_search: '{}'. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen, research.", source)}),
             )
         }
     };
@@ -806,6 +810,7 @@ fn dispatch_fetch(source: &str, args: &Value) -> (String, Value) {
         "muktabodha" => ("muktabodha_fetch".to_string(), args_out),
         "shinzen" => ("shinzen_fetch".to_string(), args_out),
         "shoku_shinzen" => ("shoku_shinzen_fetch".to_string(), args_out),
+        "research" => ("research_fetch".to_string(), args_out),
         "sat" => {
             // SAT: useid → sat_detail, url → sat_fetch
             if args.get("useid").and_then(|v| v.as_str()).is_some() {
@@ -894,6 +899,7 @@ fn legacy_to_unified(tool_name: &str) -> Option<(&'static str, &'static str)> {
         "muktabodha_search" => Some(("search", "muktabodha")),
         "shinzen_search" => Some(("search", "shinzen")),
         "shoku_shinzen_search" => Some(("search", "shoku_shinzen")),
+        "research_search" => Some(("search", "research")),
         "sat_search" => Some(("search", "sat")),
         "jozen_search" => Some(("search", "jozen")),
 
@@ -904,6 +910,7 @@ fn legacy_to_unified(tool_name: &str) -> Option<(&'static str, &'static str)> {
         "muktabodha_title_search" => Some(("title_search", "muktabodha")),
         "shinzen_title_search" => Some(("title_search", "shinzen")),
         "shoku_shinzen_title_search" => Some(("title_search", "shoku_shinzen")),
+        "research_title_search" => Some(("title_search", "research")),
 
         "cbeta_fetch" => Some(("fetch", "cbeta")),
         "tipitaka_fetch" => Some(("fetch", "tipitaka")),
@@ -912,6 +919,7 @@ fn legacy_to_unified(tool_name: &str) -> Option<(&'static str, &'static str)> {
         "muktabodha_fetch" => Some(("fetch", "muktabodha")),
         "shinzen_fetch" => Some(("fetch", "shinzen")),
         "shoku_shinzen_fetch" => Some(("fetch", "shoku_shinzen")),
+        "research_fetch" => Some(("fetch", "research")),
         "sat_detail" => Some(("fetch", "sat")),
         "sat_fetch" => Some(("fetch", "sat")),
         "jozen_fetch" => Some(("fetch", "jozen")),

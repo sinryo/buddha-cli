@@ -26,6 +26,7 @@ impl Fixture {
             .env("PATH", self.0.join("no-git"))
             .env_remove("BUDDHA_SHINZEN_DIR")
             .env_remove("BUDDHA_SHOKU_SHINZEN_DIR")
+            .env_remove("BUDDHA_RESEARCH_DIR")
             .args(args)
             .output()
             .unwrap()
@@ -48,6 +49,7 @@ fn missing_local_corpora_are_unavailable_without_clone() {
         "muktabodha",
         "shinzen",
         "shoku-shinzen",
+        "research",
     ] {
         for (command, arg) in [("search", "--query"), ("fetch", "--id")] {
             let out = f.run(&[&format!("{corpus}-{command}"), arg, "test", "--json"]);
@@ -131,6 +133,8 @@ fn uninstall_purge_preserves_shinzen_symlink_targets() {
     fs::create_dir(f.0.join("protected")).unwrap();
     symlink(f.0.join("protected"), f.0.join("SHINZEN")).unwrap();
     symlink(f.0.join("protected"), f.0.join("SHOKU_SHINZEN")).unwrap();
+    fs::create_dir(f.0.join("RESEARCH")).unwrap();
+    symlink(f.0.join("protected"), f.0.join("RESEARCH/OEAW")).unwrap();
     let out = f.run(&["uninstall", "--purge"]);
     assert!(out.status.success());
     assert_eq!(fs::read_dir(f.0.join("bin")).unwrap().count(), 0);
@@ -138,6 +142,7 @@ fn uninstall_purge_preserves_shinzen_symlink_targets() {
     assert!(
         f.0.join("SHINZEN").exists()
             && f.0.join("SHOKU_SHINZEN").exists()
+            && f.0.join("RESEARCH/OEAW").exists()
             && f.0.join("protected").exists()
     );
 }
@@ -172,12 +177,13 @@ fn mcp_missing_corpora_return_structured_error_without_clone() {
     use std::io::Write;
     use std::process::Stdio;
     let f = Fixture::new();
-    for corpus in ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha"] {
+    for corpus in ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "research"] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_buddha"))
             .env("BUDDHA_DIR", &f.0)
             .env("PATH", f.0.join("no-git"))
             .env_remove("BUDDHA_SHINZEN_DIR")
             .env_remove("BUDDHA_SHOKU_SHINZEN_DIR")
+            .env_remove("BUDDHA_RESEARCH_DIR")
             .env("BUDDHA_UNIFIED_TOOLS", "0")
             .arg("mcp")
             .stdin(Stdio::piped())

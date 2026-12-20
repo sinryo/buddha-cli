@@ -10,6 +10,7 @@ pub const LOCAL_SOURCES: &[&str] = &[
     "muktabodha",
     "shinzen",
     "shoku_shinzen",
+    "research",
 ];
 
 pub fn root(source: &str) -> Option<PathBuf> {
@@ -21,6 +22,7 @@ pub fn root(source: &str) -> Option<PathBuf> {
         "muktabodha" => muktabodha_root(),
         "shinzen" => shinzen_kunten_tei_root(),
         "shoku_shinzen" => shoku_shinzen_kunten_tei_root(),
+        "research" => research_root(),
         _ => return None,
     })
 }
@@ -34,6 +36,7 @@ pub fn local_path(source: &str, id: &str) -> Option<PathBuf> {
         "muktabodha" => resolve_muktabodha_path_direct(id),
         "shinzen" => resolve_shinzen_path_direct(id),
         "shoku_shinzen" => resolve_shoku_shinzen_path_direct(id),
+        "research" => resolve_research_path_direct(id),
         _ => None,
     }
     .filter(|p| p.is_file())
@@ -97,7 +100,8 @@ pub fn search_all(
             "sarit" => sarit_grep(&path,&pattern,usize::MAX,max_matches),
             "muktabodha" => muktabodha_grep(&path,&pattern,usize::MAX,max_matches),
             "shinzen" => shinzen_grep(&path,query,usize::MAX,max_matches),
-            "shoku_shinzen" => shoku_shinzen_grep(&path,query,usize::MAX,max_matches), _ => unreachable!(),
+            "shoku_shinzen" => shoku_shinzen_grep(&path,query,usize::MAX,max_matches),
+            "research" => research_grep(&path,&pattern,None,usize::MAX,max_matches), _ => unreachable!(),
         };
         if matches!(*source,"shinzen"|"shoku_shinzen") {
             if let Some(catalog) = catalog(source) { apply_shinzen_work_titles(&mut hits,&catalog,*source=="shoku_shinzen"); }
@@ -148,6 +152,12 @@ fn catalog(source: &str) -> Option<ShinzenWorkCatalog> {
     serde_json::from_slice(&std::fs::read(cache_dir().join(name)).ok()?).ok()
 }
 
+fn is_plain_text_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("txt") || e.eq_ignore_ascii_case("md"))
+}
+
 struct Document {
     source: String,
     id: String,
@@ -155,8 +165,16 @@ struct Document {
     xml: String,
     text: String,
     citation: String,
+    include_notes: bool,
 }
 fn document(id: &str, source: Option<&str>) -> Result<Document, String> {
+    document_with_options(id, source, false)
+}
+fn document_with_options(
+    id: &str,
+    source: Option<&str>,
+    include_notes: bool,
+) -> Result<Document, String> {
     let source = source_for_id(id, source)?;
     if !LOCAL_SOURCES.contains(&source.as_str()) {
         return Err("Only local corpora are supported".into());
@@ -180,11 +198,12 @@ fn document(id: &str, source: Option<&str>) -> Result<Document, String> {
         local_path(&source, &page_id).ok_or_else(|| format!("{source} text not found: {id}"))?;
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     let xml = decode_xml_bytes(&bytes);
-    let text = body_text(
+    let text = body_text_opts(
         &source,
         &page_id,
         &xml,
-        path.extension().is_some_and(|e| e == "txt"),
+        is_plain_text_path(&path),
+        include_notes,
     );
     let citation = if source == "shinzen" {
         let b = resolve_shinzen_bibliography_for_path(&root(&source).unwrap(), &path)
@@ -215,6 +234,7 @@ fn document(id: &str, source: Option<&str>) -> Result<Document, String> {
         xml,
         text,
         citation,
+        include_notes,
     })
 }
 
@@ -237,6 +257,7 @@ fn extract(doc: &Document, raw: &str) -> String {
     match doc.source.as_str() {
         "cbeta" => extract_cbeta_plain_from_snippet(raw, &cbeta_gaiji_map_fast(&doc.xml), false),
         "shinzen" | "shoku_shinzen" => extract_shinzen_text(raw),
+        _ if is_plain_text_path(&doc.path) => raw.to_string(),
         _ => extract_text_opts(raw, false),
     }
 }
@@ -357,6 +378,20 @@ pub fn fetch_local_with_options(
         }
     }
     let mut result = json!({"id":id,"status":"ok","source":doc.source,"text":body,"citation":cite,"preferredCitation":cite,"matchedId":doc.id,"sourcePath":doc.path,"totalLength":total,"returnedStart":start,"returnedEnd":end,"truncated":end<total});
+    if matches!(doc.source.as_str(), "shinzen" | "shoku_shinzen") {
+        let vp = parse_shinzen_volume_page(&doc.path);
+        let raw_img = extract_shinzen_graphic_url(&doc.xml);
+        let (img_path, img_avail) = resolve_shinzen_page_image(
+            raw_img.as_deref(),
+            vp.as_ref().map(|(v, _)| v.as_str()),
+            vp.as_ref().map(|(_, p)| p.as_str()),
+            doc.source == "shoku_shinzen",
+        );
+        if let Some(img) = img_path {
+            result["imagePath"] = json!(img);
+        }
+        result["imageAvailable"] = json!(img_avail);
+    }
     if let Some((start, end)) = range {
         result["lbStart"] = json!(start);
         result["lbEnd"] = json!(end);
@@ -455,8 +490,24 @@ fn chars(text: &str) -> Vec<(usize, char, char)> {
 }
 
 fn body_text(source: &str, id: &str, xml: &str, plain_file: bool) -> String {
+    body_text_opts(source, id, xml, plain_file, false)
+}
+
+fn body_text_opts(
+    source: &str,
+    id: &str,
+    xml: &str,
+    plain_file: bool,
+    include_notes: bool,
+) -> String {
     match source {
-        "cbeta" => extract_cbeta_plain_from_xml(xml, false),
+        "cbeta" => {
+            if include_notes {
+                extract_cbeta_plain_from_xml_paren_notes(xml)
+            } else {
+                extract_cbeta_plain_from_xml(xml, false)
+            }
+        }
         "shinzen" => extract_shinzen_text(xml),
         "shoku_shinzen" => apply_shoku_page_corrections(
             &extract_shinzen_lines(xml),
@@ -465,16 +516,17 @@ fn body_text(source: &str, id: &str, xml: &str, plain_file: bool) -> String {
         )
         .join("\n"),
         _ if plain_file => xml.to_string(),
-        _ => extract_text_opts(xml, false),
+        _ => extract_text_opts(xml, include_notes),
     }
 }
 
 fn prefix_count(doc: &Document, raw_end: usize) -> usize {
-    chars(&body_text(
+    chars(&body_text_opts(
         &doc.source,
         &doc.id,
         &doc.xml[..raw_end],
-        doc.path.extension().is_some_and(|e| e == "txt"),
+        is_plain_text_path(&doc.path),
+        doc.include_notes,
     ))
     .len()
 }
@@ -513,7 +565,18 @@ pub fn verify(
     line: Option<usize>,
     source: Option<&str>,
 ) -> Result<Value, String> {
-    let doc = document(id, source)?;
+    verify_with_options(id, quote, lb, line, source, false)
+}
+
+pub fn verify_with_options(
+    id: &str,
+    quote: &str,
+    lb: Option<&str>,
+    line: Option<usize>,
+    source: Option<&str>,
+    include_notes: bool,
+) -> Result<Value, String> {
+    let doc = document_with_options(id, source, include_notes)?;
     let q = chars(quote);
     if q.is_empty() {
         return Err("quote must contain searchable characters".into());
@@ -605,11 +668,23 @@ pub fn verify(
     let full = len == q.len();
     let partial = !full && len >= 2 && len * 2 >= q.len();
     let mut result = json!({"id":doc.id,"source":doc.source,"status":"not_found","quote":quote});
+    if include_notes {
+        result["includeNotes"] = json!(true);
+    }
     if !full && !partial {
-        result["nextActions"] = json!([
-            action("search", json!({"source":doc.source,"query":quote})),
-            action("search", json!({"source":"all","query":quote}))
-        ]);
+        let mut actions = Vec::new();
+        if !include_notes && doc.xml.contains("<note") {
+            let mut vargs = json!({"id":doc.id,"quote":quote,"includeNotes":true});
+            if let Some(lb) = lb {
+                vargs["lb"] = json!(lb);
+            } else if let Some(n) = line {
+                vargs["lineNumber"] = json!(n);
+            }
+            actions.push(action("verify", vargs));
+        }
+        actions.push(action("search", json!({"source":doc.source,"query":quote})));
+        actions.push(action("search", json!({"source":"all","query":quote})));
+        result["nextActions"] = json!(actions);
         return Ok(result);
     }
     let start = end - len;
@@ -789,10 +864,19 @@ pub fn render(value: &Value) -> String {
         return items
             .iter()
             .map(|v| {
+                let img_line = if v["imageAvailable"].as_bool() == Some(true) {
+                    v["imagePath"]
+                        .as_str()
+                        .map(|p| format!("# image: {p}\n"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 format!(
-                    "# {}  {}\n{}\n{}",
+                    "# {}  {}\n{}{}\n{}",
                     v["id"].as_str().unwrap_or(""),
                     v["preferredCitation"].as_str().unwrap_or(""),
+                    img_line,
                     v["text"].as_str().or(v["error"].as_str()).unwrap_or(""),
                     v.get("nextAction")
                         .map(|a| format!(

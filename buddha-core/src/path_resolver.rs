@@ -44,6 +44,12 @@ pub fn sarit_root() -> PathBuf {
 pub fn muktabodha_root() -> PathBuf {
     buddha_home().join("MUKTABODHA")
 }
+pub fn research_root() -> PathBuf {
+    if let Ok(p) = std::env::var("BUDDHA_RESEARCH_DIR") {
+        return PathBuf::from(p);
+    }
+    buddha_home().join("RESEARCH")
+}
 pub fn shinzen_root() -> PathBuf {
     if let Ok(p) = std::env::var("BUDDHA_SHINZEN_DIR") {
         return PathBuf::from(p);
@@ -803,6 +809,80 @@ pub fn resolve_muktabodha_by_id(index: &[IndexEntry], id: &str) -> Option<PathBu
     result.into_inner().unwrap()
 }
 
+/// Fast direct path resolution for local RESEARCH collections (`$BUDDHA_DIR/RESEARCH`).
+/// Accepts optional `RS:` prefix and relative path with or without `.txt` / `.md` / `.xml`.
+pub fn resolve_research_path_direct(id: &str) -> Option<PathBuf> {
+    let trimmed = id.trim();
+    let rel = if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("RS:") {
+        &trimmed[3..]
+    } else {
+        trimmed
+    };
+    let rel = rel.trim_start_matches('/');
+    if rel.is_empty() || rel.contains('\\') {
+        return None;
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+    let root = research_root();
+    let direct = root.join(rel_path);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    for ext in ["txt", "md", "xml"] {
+        let p = root.join(format!("{rel}.{ext}"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Resolve a RESEARCH document path by `RS:...` ID or file stem using direct resolution then index fallback.
+pub fn resolve_research_by_id(index: &[IndexEntry], id: &str) -> Option<PathBuf> {
+    if let Some(path) = resolve_research_path_direct(id) {
+        return Some(path);
+    }
+    let trimmed = id.trim();
+    let normalized = if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("RS:") {
+        trimmed.to_string()
+    } else {
+        format!("RS:{trimmed}")
+    };
+    let norm_lower = normalized.to_ascii_lowercase();
+    let raw_lower = trimmed.to_ascii_lowercase();
+    for e in index {
+        if e.id == normalized || e.id.eq_ignore_ascii_case(&norm_lower) {
+            let p = PathBuf::from(&e.path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for e in index {
+        if Path::new(&e.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(&raw_lower))
+        {
+            let p = PathBuf::from(&e.path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 pub fn resolve_shinzen_path_direct(id: &str) -> Option<PathBuf> {
     let re = Regex::new(r"^SZ(\d+)p(\d+)$").ok()?;
     let caps = re.captures(id)?;
@@ -823,6 +903,144 @@ pub fn resolve_shinzen_by_id(index: &[IndexEntry], id: &str) -> Option<PathBuf> 
         .find(|e| e.id == id)
         .map(|e| PathBuf::from(&e.path))
         .filter(|p| p.exists())
+}
+
+/// Candidate roots for local kukai-tei page-image archives (`真言宗全書` / `続真言宗全書_images`).
+pub fn kukai_tei_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(custom) = std::env::var("BUDDHA_KUKAI_TEI_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            roots.push(PathBuf::from(trimmed));
+        }
+    }
+    roots.push(buddha_home().join("kukai-tei"));
+    roots.push(PathBuf::from("/Volumes/tank/kukai-tei"));
+    roots.push(PathBuf::from("/Volumes/commons/kukai-tei"));
+    roots
+}
+
+fn parse_vol_page_from_graphic_url(raw_url: &str) -> Option<(usize, usize)> {
+    static RE_JP: OnceLock<Regex> = OnceLock::new();
+    static RE_EN: OnceLock<Regex> = OnceLock::new();
+    let re_jp = RE_JP.get_or_init(|| Regex::new(r"第(\d+)巻[^/]*[/\-](?:page_)?(\d+)").unwrap());
+    if let Some(c) = re_jp.captures(raw_url) {
+        if let (Ok(v), Ok(p)) = (c[1].parse::<usize>(), c[2].parse::<usize>()) {
+            return Some((v, p));
+        }
+    }
+    let re_en = RE_EN.get_or_init(|| Regex::new(r"(?i)vol(?:ume)?[_-]?(\d+)[/\-](?:page_)?(\d+)").unwrap());
+    if let Some(c) = re_en.captures(raw_url) {
+        if let (Ok(v), Ok(p)) = (c[1].parse::<usize>(), c[2].parse::<usize>()) {
+            return Some((v, p));
+        }
+    }
+    None
+}
+
+/// Resolve a SHINZEN or SHOKU_SHINZEN print page image against candidate `kukai-tei` roots.
+/// Returns `(resolved_or_original_path, exists_on_disk)`.
+pub fn resolve_shinzen_page_image_at(
+    roots: &[PathBuf],
+    raw_url: Option<&str>,
+    volume: Option<&str>,
+    page: Option<&str>,
+    is_shoku: bool,
+) -> (Option<String>, bool) {
+    if let Some(raw) = raw_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if Path::new(raw).is_file() {
+            return (Some(raw.to_string()), true);
+        }
+        if let Some((_, suffix)) = raw.split_once("/kukai-tei/") {
+            for root in roots {
+                let candidate = root.join(suffix);
+                if candidate.is_file() {
+                    return (Some(candidate.to_string_lossy().into_owned()), true);
+                }
+            }
+        }
+    }
+
+    let parsed_vp = match (
+        volume.and_then(|v| v.trim().parse::<usize>().ok()),
+        page.and_then(|p| p.trim().parse::<usize>().ok()),
+    ) {
+        (Some(v), Some(p)) => Some((v, p)),
+        _ => raw_url.and_then(parse_vol_page_from_graphic_url),
+    };
+
+    if let Some((vol_num, page_num)) = parsed_vp {
+        for root in roots {
+            let mut candidates = Vec::new();
+            if is_shoku {
+                let img_dir = root.join("続真言宗全書_images");
+                candidates.push(img_dir.join(format!("第{:02}巻-{:03}.jpg", vol_num, page_num)));
+                candidates.push(img_dir.join(format!("第{:02}巻-{:04}.jpg", vol_num, page_num)));
+                if vol_num == 42 {
+                    candidates.push(
+                        img_dir.join(format!("第42巻（解題）-{:03}.jpg", page_num)),
+                    );
+                    candidates.push(
+                        img_dir.join(format!("第42巻（解題）-{:04}.jpg", page_num)),
+                    );
+                }
+                candidates.push(
+                    root.join("続真言宗全書")
+                        .join(format!("第{:02}巻", vol_num))
+                        .join(format!("page_{:03}.png", page_num)),
+                );
+                candidates.push(
+                    root.join("続真言宗全書")
+                        .join(format!("第{:02}巻", vol_num))
+                        .join(format!("page_{:03}.jpg", page_num)),
+                );
+            } else {
+                let sz_dir = root.join("真言宗全書");
+                candidates.push(
+                    sz_dir
+                        .join(format!("第{:02}巻", vol_num))
+                        .join(format!("page_{:03}.png", page_num)),
+                );
+                candidates.push(
+                    sz_dir
+                        .join(format!("第{:02}巻", vol_num))
+                        .join(format!("page_{:04}.png", page_num)),
+                );
+                candidates.push(
+                    sz_dir
+                        .join(format!("第{:02}巻", vol_num))
+                        .join(format!("page_{:03}.jpg", page_num)),
+                );
+                if vol_num == 42 {
+                    candidates.push(sz_dir.join("解題").join(format!("page_{:03}.png", page_num)));
+                }
+            }
+            for cand in candidates {
+                if cand.is_file() {
+                    return (Some(cand.to_string_lossy().into_owned()), true);
+                }
+            }
+        }
+    }
+
+    (
+        raw_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        false,
+    )
+}
+
+/// Resolve a SHINZEN or SHOKU_SHINZEN print page image against standard `kukai-tei` roots.
+pub fn resolve_shinzen_page_image(
+    raw_url: Option<&str>,
+    volume: Option<&str>,
+    page: Option<&str>,
+    is_shoku: bool,
+) -> (Option<String>, bool) {
+    let roots = kukai_tei_roots();
+    resolve_shinzen_page_image_at(&roots, raw_url, volume, page, is_shoku)
 }
 
 /// 続真言宗全書: ページID(e.g. SKZ09p0243)から直接パス解決。
@@ -1050,5 +1268,49 @@ mod tests {
         ];
         let p = resolve_tipitaka_by_id(&idx, "base").unwrap();
         assert_eq!(p.file_name().unwrap(), "base0.xml");
+    }
+
+    #[test]
+    fn resolves_shinzen_and_shoku_shinzen_page_images_across_moved_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let sz = root.join("真言宗全書/第15巻/page_094.png");
+        let skz = root.join("続真言宗全書_images/第18巻-208.jpg");
+        let skz42 = root.join("続真言宗全書_images/第42巻（解題）-005.jpg");
+        fs::create_dir_all(sz.parent().unwrap()).unwrap();
+        fs::create_dir_all(skz.parent().unwrap()).unwrap();
+        fs::write(&sz, b"png").unwrap();
+        fs::write(&skz, b"jpg").unwrap();
+        fs::write(&skz42, b"jpg").unwrap();
+
+        let (p1, ok1) = resolve_shinzen_page_image_at(
+            std::slice::from_ref(&root),
+            Some("/Volumes/commons/kukai-tei/真言宗全書/第15巻/page_094.png"),
+            Some("15"),
+            Some("94"),
+            false,
+        );
+        assert!(ok1);
+        assert_eq!(p1.as_deref(), Some(sz.to_string_lossy().as_ref()));
+
+        let (p2, ok2) = resolve_shinzen_page_image_at(
+            std::slice::from_ref(&root),
+            Some("/home/shinryo/skz_img/vol18/page_208.png"),
+            Some("18"),
+            Some("208"),
+            true,
+        );
+        assert!(ok2);
+        assert_eq!(p2.as_deref(), Some(skz.to_string_lossy().as_ref()));
+
+        let (p3, ok3) = resolve_shinzen_page_image_at(
+            std::slice::from_ref(&root),
+            None,
+            Some("42"),
+            Some("005"),
+            true,
+        );
+        assert!(ok3);
+        assert_eq!(p3.as_deref(), Some(skz42.to_string_lossy().as_ref()));
     }
 }

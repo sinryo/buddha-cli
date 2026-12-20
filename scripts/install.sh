@@ -14,11 +14,12 @@ fi
 
 usage() {
   cat <<EOF
-Usage: scripts/install.sh [--prefix <path>] [--write-path]
+Usage: scripts/install.sh [--prefix <path>] [--write-path] [--skip-research]
 
 Options:
   --prefix <path>   Install base (BUDDHA_DIR). Default: \$BUDDHA_DIR or ~/.buddha
   --write-path      Append 'export BUDDHA_DIR=...; export PATH="\$BUDDHA_DIR/bin:\$PATH"' to your shell rc (~/.zshrc or ~/.bashrc)
+  --skip-research   Skip downloading open-access Yoga/Vedanta research corpora (JoYS, Advaita Sharada, Wisdom Library, Internet Archive)
 
 Environment:
   BUDDHA_DIR        Install base. Overrides default if set.
@@ -29,12 +30,14 @@ This will:
   2) copy target/release/buddha to \$BUDDHA_DIR/bin
   3) create \$BUDDHA_DIR/bin/buddha-mcp alias (symlink; copy fallback)
   4) create \$BUDDHA_DIR/bin/daizo + daizo-mcp + daizo-cli compatibility aliases
-  5) run: \$BUDDHA_DIR/bin/buddha index-rebuild --source all (automatically downloads/updates data)
+  5) fetch GRETIL, SARIT, MUKTABODHA, and curated open-access Yoga/Vedanta research corpora (unless --skip-research)
+  6) run: \$BUDDHA_DIR/bin/buddha index-rebuild --source all && buddha research-index
 EOF
 }
 
 PREFIX="${BUDDHA_DIR:-${DAIZO_DIR:-}}"
 WRITE_PATH=0
+SKIP_RESEARCH=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -42,6 +45,8 @@ while [ $# -gt 0 ]; do
       PREFIX="$2"; shift 2 ;;
     --write-path)
       WRITE_PATH=1; shift ;;
+    --skip-research)
+      SKIP_RESEARCH=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -244,9 +249,25 @@ else
   echo -e "\033[32m✅ MUKTABODHA fetched and extracted / MUKTABODHAの取得と展開が完了 / MUKTABODHA 下載並解壓完成\033[0m"
 fi
 
+if [ "$SKIP_RESEARCH" -eq 0 ]; then
+  echo -e "\033[36m📚 Fetching Yoga/Vedanta open-access research corpora (JoYS, Advaita Sharada, WisdomLib, Archive.org)...\033[0m"
+  if command -v python3 >/dev/null 2>&1 && [ -f "$REPO_DIR/scripts/fetch-research-yoga.py" ]; then
+    BUDDHA_DIR="$PREFIX" python3 "$REPO_DIR/scripts/fetch-research-yoga.py" --root "$PREFIX/RESEARCH" || {
+      echo "[warn] research corpora fetch had warnings; continuing" >&2
+    }
+  else
+    echo "[warn] python3 or scripts/fetch-research-yoga.py not found; skipping research corpora fetch" >&2
+  fi
+fi
+
 BUDDHA_DIR="$PREFIX" "$BIN_OUT/buddha" index-rebuild --source all || {
   echo "[warn] index rebuild failed; you can run: BUDDHA_DIR=$PREFIX $BIN_OUT/buddha index-rebuild --source all" >&2
 }
+if [ -d "$PREFIX/RESEARCH" ]; then
+  BUDDHA_DIR="$PREFIX" "$BIN_OUT/buddha" research-index || {
+    echo "[warn] research-index failed; you can run: BUDDHA_DIR=$PREFIX $BIN_OUT/buddha research-index" >&2
+  }
+fi
 echo -e "\033[32m✅ Index building completed / インデックス構築完了 / 索引構建完成\033[0m"
 
 echo -e "\033[36m⚙️  Configuring environment... / 環境設定中... / 正在配置環境...\033[0m"

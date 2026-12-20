@@ -1,4 +1,3 @@
-use crate::cmd::sat::http_client;
 use buddha_core::text_utils::truncate_chars;
 use regex::Regex;
 use scraper::{Html, Selector};
@@ -47,12 +46,34 @@ fn jozen_cache_path_for(key: &str) -> PathBuf {
 
 // ---- HTTP helpers ----
 
+fn jozen_http_client() -> &'static reqwest::blocking::Client {
+    static CLI: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLI.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(25))
+            .user_agent(concat!("buddha-cli/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap()
+    })
+}
+
+fn is_valid_jozen_search_html(s: &str) -> bool {
+    !s.trim().is_empty() && (s.contains("result_table") || s.contains("rlt1") || s.contains("該当するデータ"))
+}
+
+fn is_valid_jozen_detail_html(s: &str) -> bool {
+    !s.trim().is_empty() && (s.contains("sd_table") || s.contains("sdt01"))
+}
+
 fn http_get_with_retry(url: &str, max_retries: u32) -> Option<String> {
     crate::cmd::common::send_with_retry(
-        || http_client().get(url),
-        |resp| resp.text().ok(),
+        || jozen_http_client().get(url),
+        |resp| {
+            let txt = resp.text().ok()?;
+            is_valid_jozen_detail_html(&txt).then_some(txt)
+        },
         max_retries + 1,
-        500,
+        750,
         |status| status.as_u16() == 429 || status.is_server_error(),
     )
 }
@@ -63,10 +84,13 @@ fn http_post_form_with_retry(
     max_retries: u32,
 ) -> Option<String> {
     crate::cmd::common::send_with_retry(
-        || http_client().post(url).form(&params),
-        |resp| resp.text().ok(),
+        || jozen_http_client().post(url).form(&params),
+        |resp| {
+            let txt = resp.text().ok()?;
+            is_valid_jozen_search_html(&txt).then_some(txt)
+        },
         max_retries + 1,
-        500,
+        750,
         |status| status.as_u16() == 429 || status.is_server_error(),
     )
 }
@@ -78,11 +102,13 @@ fn jozen_search_html(query: &str, page: usize) -> Option<String> {
     let key = format!("POST|{}|keywd={}|page={}", URL, query, page);
     let cpath = jozen_cache_path_for(&key);
     if let Ok(s) = std::fs::read_to_string(&cpath) {
-        return Some(s);
+        if is_valid_jozen_search_html(&s) {
+            return Some(s);
+        }
     }
     let params: Vec<(&str, String)> =
         vec![("keywd", query.to_string()), ("page", page.to_string())];
-    if let Some(txt) = http_post_form_with_retry(URL, &params, 3) {
+    if let Some(txt) = http_post_form_with_retry(URL, &params, 4) {
         let _ = std::fs::write(&cpath, &txt);
         return Some(txt);
     }
@@ -108,9 +134,11 @@ fn jozen_detail_html(lineno: &str) -> Option<String> {
     let key = format!("GET|{}", url);
     let cpath = jozen_cache_path_for(&key);
     if let Ok(s) = std::fs::read_to_string(&cpath) {
-        return Some(s);
+        if is_valid_jozen_detail_html(&s) {
+            return Some(s);
+        }
     }
-    if let Some(txt) = http_get_with_retry(&url, 3) {
+    if let Some(txt) = http_get_with_retry(&url, 4) {
         let _ = std::fs::write(&cpath, &txt);
         return Some(txt);
     }
@@ -393,17 +421,12 @@ pub(crate) fn jozen_search(
     max_snippet_chars: usize,
     json: bool,
 ) -> anyhow::Result<()> {
-    let html = jozen_search_html(query, page);
-    let Some(html) = html else {
-        if json {
-            println!(
-                "{}",
-                serde_json::json!({"jsonrpc":"2.0","id":null,"result":{"content":[{"type":"text","text":"No response from jodoshuzensho.jp"}],"_meta":{"query":query,"page":page,"results":0}}})
-            );
-        } else {
-            eprintln!("No response from jodoshuzensho.jp");
-        }
-        return Ok(());
+    let Some(html) = jozen_search_html(query, page) else {
+        anyhow::bail!(
+            "network error: jodoshuzensho.jp did not return a valid search response for query={:?} page={} after retries (throttle parallel requests and retry)",
+            query,
+            page
+        );
     };
 
     let parsed = jozen_parse_search_html(&html, query, max_results, max_snippet_chars);
@@ -449,42 +472,63 @@ pub(crate) fn jozen_fetch(
     max_chars: Option<usize>,
     json: bool,
 ) -> anyhow::Result<()> {
-    let html = jozen_detail_html(lineno);
-    let Some(html) = html else {
-        if json {
-            println!(
-                "{}",
-                serde_json::json!({"jsonrpc":"2.0","id":null,"result":{"content":[{"type":"text","text":format!("No response for lineno={}", lineno)}],"_meta":{"lineno":lineno}}})
-            );
-        } else {
-            eprintln!("No response for lineno={}", lineno);
-        }
-        return Ok(());
+    let Some(html) = jozen_detail_html(lineno) else {
+        anyhow::bail!(
+            "network error: jodoshuzensho.jp did not return a valid detail page for lineno={} after retries (throttle parallel requests and retry)",
+            lineno
+        );
     };
 
     let source_url = jozen_detail_url(lineno);
+    let image_url = jozen_image_url(lineno);
     let detail = jozen_extract_detail(&html, &source_url);
 
     let mut content = detail.content.clone();
     let total_chars = content.chars().count();
-    let sc = start_char.unwrap_or(0);
+    let sc = start_char.unwrap_or(0).min(total_chars);
     let mc = max_chars.unwrap_or(8000);
     if sc > 0 || mc < total_chars {
         content = content.chars().skip(sc).take(mc).collect();
     }
+    let returned_end = sc + content.chars().count();
+    let truncated = returned_end < total_chars;
 
     if json {
-        let meta = serde_json::json!({
+        let mut next_actions = Vec::new();
+        if let Some(next) = &detail.page_next {
+            next_actions.push(serde_json::json!({
+                "tool": "jozen_fetch",
+                "args": {"lineno": next},
+                "reason": "next-page"
+            }));
+        }
+        if let Some(prev) = &detail.page_prev {
+            next_actions.push(serde_json::json!({
+                "tool": "jozen_fetch",
+                "args": {"lineno": prev},
+                "reason": "prev-page"
+            }));
+        }
+        let mut meta = serde_json::json!({
             "lineno": lineno,
             "sourceUrl": detail.source_url,
+            "imageUrl": image_url,
             "workHeader": detail.work_header,
             "textno": detail.textno,
             "pagePrev": detail.page_prev,
             "pageNext": detail.page_next,
             "lineIds": detail.line_ids,
             "totalChars": total_chars,
+            "totalLength": total_chars,
             "startChar": sc,
+            "returnedStart": sc,
+            "returnedEnd": returned_end,
+            "truncated": truncated,
+            "nextActions": next_actions,
         });
+        if truncated {
+            meta["nextStartChar"] = serde_json::json!(returned_end);
+        }
         let envelope = serde_json::json!({
             "jsonrpc": "2.0",
             "id": null,
@@ -496,14 +540,23 @@ pub(crate) fn jozen_fetch(
         println!("{}", serde_json::to_string(&envelope)?);
     } else {
         if !detail.work_header.is_empty() {
-            println!("=== {} ===", detail.work_header);
+            println!("# {}  {}", lineno.trim(), detail.work_header);
+        } else {
+            println!("# {}", lineno.trim());
         }
+        println!("# imageUrl: {}", image_url);
         println!("{}", content);
+        if truncated {
+            println!(
+                "# truncated: chars {}-{} of {}; continue with --start-char {}",
+                sc, returned_end, total_chars, returned_end
+            );
+        }
         if let Some(prev) = &detail.page_prev {
-            eprintln!("prev: {}", prev);
+            println!("# prev: buddha jozen-fetch --lineno {} --text", prev);
         }
         if let Some(next) = &detail.page_next {
-            eprintln!("next: {}", next);
+            println!("# next: buddha jozen-fetch --lineno {} --text", next);
         }
     }
     Ok(())

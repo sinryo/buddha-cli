@@ -116,6 +116,8 @@ static SHINZEN_XML_PATHS_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<PathBuf>
     OnceLock::new();
 static MUKTABODHA_PATHS_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<PathBuf>>>>> =
     OnceLock::new();
+static RESEARCH_PATHS_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<PathBuf>>>>> =
+    OnceLock::new();
 
 fn is_sarit_xml(path: &Path, name: &str) -> bool {
     if !name.ends_with(".xml") {
@@ -147,6 +149,159 @@ fn is_muktabodha_file(path: &Path, name: &str) -> bool {
         }
     }
     true
+}
+
+fn is_research_file(path: &Path, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !(lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".xml")) {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "readme.md" | "license.md" | "changelog.md" | "nextjs-readme.md"
+    ) {
+        return false;
+    }
+    let p = path.to_string_lossy();
+    for bad in ["/.git/", "/__MACOSX/", "/node_modules/", "/data-rdf/"] {
+        if p.contains(bad) {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_research_paths(root: &Path) -> Vec<PathBuf> {
+    let paths = Mutex::new(Vec::new());
+    WalkBuilder::new(root)
+        .hidden(false)
+        .follow_links(true)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .build_parallel()
+        .run(|| {
+            Box::new(|entry| {
+                if let Ok(e) = entry {
+                    if e.file_type().is_some_and(|ft| ft.is_file()) {
+                        if let Some(name) = e.path().file_name().and_then(|s| s.to_str()) {
+                            if is_research_file(e.path(), name) {
+                                paths.lock().unwrap().push(e.into_path());
+                            }
+                        }
+                    }
+                }
+                ignore::WalkState::Continue
+            })
+        });
+    let mut out = paths.into_inner().unwrap();
+    out.sort();
+    out
+}
+
+fn collect_research_paths_cached(root: &Path) -> Arc<Vec<PathBuf>> {
+    let key = root.to_path_buf();
+    let m = RESEARCH_PATHS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = m.lock().unwrap().get(&key).cloned() {
+        return v;
+    }
+    let arc = Arc::new(collect_research_paths(root));
+    m.lock().unwrap().insert(key, arc.clone());
+    arc
+}
+
+pub fn research_id_for_path(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut no_ext = rel.to_path_buf();
+    no_ext.set_extension("");
+    let joined = no_ext
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("RS:{joined}")
+}
+
+fn research_collection_for_path(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components()
+        .find_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().map(str::to_string),
+            _ => None,
+        })
+        .unwrap_or_else(|| "RESEARCH".to_string())
+}
+
+fn extract_markdown_heading(path: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let f = File::open(path).ok()?;
+    let reader = BufReader::new(f);
+    for line in reader.lines().take(20).flatten() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let heading = rest.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                return Some(heading.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn load_research_catalog_titles(root: &Path) -> HashMap<String, String> {
+    fn ingest_value(v: &serde_json::Value, out: &mut HashMap<String, String>) {
+        match v {
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    ingest_value(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if let (Some(txt), Some(title)) = (
+                    map.get("txt_file").and_then(|x| x.as_str()),
+                    map.get("title").and_then(|x| x.as_str()),
+                ) {
+                    if !txt.is_empty() && !title.is_empty() {
+                        out.entry(txt.to_string())
+                            .or_insert_with(|| title.split_whitespace().collect::<Vec<_>>().join(" "));
+                    }
+                }
+                for val in map.values() {
+                    if val.is_array() || val.is_object() {
+                        ingest_value(val, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut titles = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return titles;
+    };
+    for col_entry in entries.flatten() {
+        let col_path = col_entry.path();
+        if !col_path.is_dir() {
+            continue;
+        }
+        for name in [
+            "catalog.json",
+            "monographs/monographs_catalog.json",
+            "wzks/wzks_oai_catalog.json",
+        ] {
+            let p = col_path.join(name);
+            if let Ok(bytes) = std::fs::read(&p) {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    ingest_value(&val, &mut titles);
+                }
+            }
+        }
+    }
+    titles
 }
 
 fn parse_shinzen_volume_page(path: &Path) -> Option<(String, String)> {
@@ -2610,6 +2765,111 @@ pub fn build_muktabodha_index(root: &Path) -> Vec<IndexEntry> {
         .collect()
 }
 
+/// Build index for `$BUDDHA_DIR/RESEARCH` (`.txt`, `.md`, `.xml`; follows collection symlinks).
+pub fn build_research_index(root: &Path) -> Vec<IndexEntry> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let paths = collect_research_paths(root);
+    let catalog_titles = load_research_catalog_titles(root);
+
+    paths
+        .par_iter()
+        .filter_map(|p| {
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let id = research_id_for_path(root, p);
+            let collection = research_collection_for_path(root, p);
+            let stem = stem_from(p);
+            let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+
+            let title = if ext == "xml" {
+                extract_tei_title(p).unwrap_or_else(|| stem.replace('_', " "))
+            } else if ext == "md" {
+                extract_markdown_heading(p).unwrap_or_else(|| stem.replace('_', " "))
+            } else {
+                catalog_titles
+                    .get(file_name)
+                    .cloned()
+                    .unwrap_or_else(|| stem.replace('_', " "))
+            };
+            let title = format!("[{collection}] {title}");
+
+            let mut meta: BTreeMap<String, String> = BTreeMap::new();
+            meta.insert("indexVersion".to_string(), "research_index_v1".to_string());
+            meta.insert("collection".to_string(), collection);
+            meta.insert("ext".to_string(), ext);
+
+            Some(IndexEntry {
+                id,
+                title,
+                path: p.to_string_lossy().to_string(),
+                meta: Some(meta),
+            })
+        })
+        .collect()
+}
+
+fn extract_tei_title(p: &Path) -> Option<String> {
+    let f = File::open(p).ok()?;
+    let mut reader = Reader::from_reader(BufReader::new(f));
+    reader.config_mut().trim_text_start = true;
+    reader.config_mut().trim_text_end = true;
+    let mut buf = Vec::new();
+    let mut title: Option<String> = None;
+    let mut in_header = false;
+    let mut in_title = false;
+    let mut path_stack: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..60_000usize {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name_owned = e.name().as_ref().to_owned();
+                let name = local_name(&name_owned).to_vec();
+                path_stack.push(name.clone());
+                if name.as_slice() == b"teiHeader" {
+                    in_header = true;
+                }
+                if in_header
+                    && name.as_slice() == b"title"
+                    && path_stack.iter().any(|n| n.as_slice() == b"titleStmt")
+                {
+                    in_title = true;
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name_owned = e.name().as_ref().to_owned();
+                let name = local_name(&name_owned);
+                if name == b"title" {
+                    in_title = false;
+                }
+                if name == b"teiHeader" {
+                    if title.is_some() {
+                        break;
+                    }
+                    in_header = false;
+                }
+                path_stack.pop();
+            }
+            Ok(Event::Text(t)) => {
+                if in_title && title.is_none() {
+                    let t = t.decode().unwrap_or_default().into_owned();
+                    let tt = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !tt.trim().is_empty() {
+                        title = Some(tt);
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    title
+}
+
 // GRETIL 用: TEI ヘッダ（titleStmt/author/editor/respStmt/publisher/date）と本文<head>からメタ情報を抽出
 pub fn build_gretil_index(root: &Path) -> Vec<IndexEntry> {
     let paths = collect_xml_paths(root, |_, name| name.ends_with(".xml"));
@@ -4036,6 +4296,17 @@ fn extract_cbeta_plain_impl(
     include_notes: bool,
     fragment: bool,
 ) -> String {
+    extract_cbeta_plain_impl_with_marker(xml, gaiji, include_notes, fragment, " [注] ", "")
+}
+
+fn extract_cbeta_plain_impl_with_marker(
+    xml: &str,
+    gaiji: Option<&HashMap<String, String>>,
+    include_notes: bool,
+    fragment: bool,
+    note_prefix: &str,
+    note_suffix: &str,
+) -> String {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text_start = true;
     reader.config_mut().trim_text_end = true;
@@ -4076,16 +4347,17 @@ fn extract_cbeta_plain_impl(
                 }
 
                 if collect_note {
-                    note_depth += 1;
                     if name == b"g" {
                         if let Some(r) = attr_val(&e, b"ref") {
                             let key = r.trim_start_matches('#').to_string();
                             if let Some(v) = gaiji.and_then(|m| m.get(&key)) {
                                 note_buf.push_str(v);
                                 replaced_g_depth = 1;
+                                continue;
                             }
                         }
                     }
+                    note_depth += 1;
                     continue;
                 }
 
@@ -4186,8 +4458,9 @@ fn extract_cbeta_plain_impl(
                     if name == b"note" && note_depth == 0 {
                         let t = note_buf.split_whitespace().collect::<Vec<_>>().join(" ");
                         if !t.is_empty() {
-                            out.push_str(" [注] ");
+                            out.push_str(note_prefix);
                             out.push_str(&t);
+                            out.push_str(note_suffix);
                         }
                         collect_note = false;
                         note_buf.clear();
@@ -4235,6 +4508,13 @@ fn extract_cbeta_plain_impl(
 pub fn extract_cbeta_plain_from_xml(xml: &str, include_notes: bool) -> String {
     let gaiji = cbeta_gaiji_map_fast(xml);
     extract_cbeta_plain_impl(xml, Some(&gaiji), include_notes, false)
+}
+
+/// Extract CBETA plain text with inline `<note>` wrapped in `（...）` so `verify --include-notes`
+/// matches warichu text without injecting alphanumeric `[注]` characters.
+pub fn extract_cbeta_plain_from_xml_paren_notes(xml: &str) -> String {
+    let gaiji = cbeta_gaiji_map_fast(xml);
+    extract_cbeta_plain_impl_with_marker(xml, Some(&gaiji), true, false, "（", "）")
 }
 
 /// Extract CBETA plain text from an XML snippet, using a gaiji map precomputed
@@ -5959,6 +6239,91 @@ pub fn muktabodha_grep(
     results
 }
 
+pub fn research_grep(
+    root: &Path,
+    query: &str,
+    collection: Option<&str>,
+    max_results: usize,
+    max_matches_per_file: usize,
+) -> Vec<GrepResult> {
+    let matcher = match RegexMatcherBuilder::new()
+        .case_insensitive(true)
+        .multi_line(true)
+        .build(query)
+    {
+        Ok(m) => m,
+        Err(_) => return Vec::new(),
+    };
+
+    let col_filter = collection
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let paths = collect_research_paths_cached(root);
+
+    let mut results: Vec<GrepResult> = paths
+        .par_iter()
+        .filter(|p| {
+            if let Some(ref wanted) = col_filter {
+                research_collection_for_path(root, p).eq_ignore_ascii_case(wanted)
+            } else {
+                true
+            }
+        })
+        .filter_map(|p| {
+            let rg_matches = ripgrep_search_file(p, &matcher, max_matches_per_file)?;
+            let file_size = std::fs::metadata(p).ok().map(|m| m.len()).unwrap_or(0);
+
+            let grep_matches: Vec<GrepMatch> = rg_matches
+                .iter()
+                .map(|m| {
+                    let highlight = matcher
+                        .find(m.line_content.as_bytes())
+                        .ok()
+                        .flatten()
+                        .map(|mat| {
+                            m.line_content
+                                .get(mat.start()..mat.end())
+                                .unwrap_or("")
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+
+                    GrepMatch {
+                        context: m.line_content.clone(),
+                        highlight,
+                        juan_number: None,
+                        section: None,
+                        line_number: Some(m.line_number as usize),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+
+            let file_id = research_id_for_path(root, p);
+            let title = file_id.clone();
+            let total_matches = grep_matches.len();
+            let fetch_hints = FetchHints {
+                recommended_parts: vec!["full".to_string()],
+                total_content_size: Some(format!("{}KB", file_size / 1024)),
+                structure_info: Vec::new(),
+            };
+            Some(GrepResult {
+                file_path: p.to_string_lossy().to_string(),
+                file_id,
+                title,
+                biblio: None,
+                matches: grep_matches,
+                total_matches,
+                fetch_hints,
+            })
+        })
+        .collect();
+
+    grep_sort_best_first(&mut results, max_results);
+    results
+}
+
 mod lib_line_extraction;
 pub use lib_line_extraction::*;
 
@@ -6997,6 +7362,176 @@ pub fn apply_shoku_page_corrections(
 }
 
 /// "volume_02_page_128" → Some("SKZ02p0128")
+/// Map a Taishō sutra number (`1..=2920`) to its Taishō volume(s) (`1..=85`).
+/// Sutra 220 (大般若波羅蜜多經) spans volumes 5, 6, and 7; all other numbers map to a single volume.
+pub fn taisho_volumes_for_sutra_num(num: u16) -> Vec<u8> {
+    const VOL_MAX: &[(u16, u8)] = &[
+        (98, 1), (151, 2), (191, 3), (219, 4), (220, 5), (220, 6), (220, 7), (261, 8),
+        (278, 9), (309, 10), (320, 11), (396, 12), (424, 13), (584, 14), (655, 15), (720, 16),
+        (847, 17), (917, 18), (1029, 19), (1198, 20), (1420, 21), (1434, 22), (1447, 23),
+        (1504, 24), (1518, 25), (1544, 26), (1545, 27), (1557, 28), (1563, 29), (1584, 30),
+        (1627, 31), (1692, 32), (1717, 33), (1730, 34), (1735, 35), (1743, 36), (1764, 37),
+        (1782, 38), (1803, 39), (1820, 40), (1823, 41), (1828, 42), (1834, 43), (1851, 44),
+        (1910, 45), (1956, 46), (2000, 47), (2025, 48), (2039, 49), (2065, 50), (2101, 51),
+        (2120, 52), (2122, 53), (2144, 54), (2184, 55), (2200, 56), (2210, 57), (2215, 58),
+        (2217, 59), (2220, 60), (2245, 61), (2248, 62), (2250, 63), (2254, 64), (2262, 65),
+        (2265, 66), (2266, 67), (2271, 68), (2290, 69), (2308, 70), (2325, 71), (2340, 72),
+        (2346, 73), (2384, 74), (2408, 75), (2410, 76), (2460, 77), (2509, 78), (2542, 79),
+        (2561, 80), (2579, 81), (2607, 82), (2679, 83), (2731, 84), (2920, 85),
+    ];
+    if num == 0 || num > 2920 {
+        return Vec::new();
+    }
+    if num == 220 {
+        return vec![5, 6, 7];
+    }
+    for &(max_n, vol) in VOL_MAX {
+        if num <= max_n {
+            return vec![vol];
+        }
+    }
+    Vec::new()
+}
+
+/// Normalize SAT2018 `wrap7.php` filter tokens (`fq`), `--vol`, and `--work` into the exact
+/// node-key syntax expected by `wrap7.php` (`v09`, `2216_59`, or series name).
+/// Accepts human-friendly forms such as `vol:9`, `v82`, `T59n2216`, `T2216`, `2216`, `snumid:2216_59`.
+pub fn normalize_sat_fq_list(
+    raw_fq: &[String],
+    vol: Option<&str>,
+    work: Option<&str>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    fn push_unique(out: &mut Vec<String>, s: String) {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+
+    let explicit_vol: Option<u8> = vol.and_then(|v| {
+        let t = v
+            .trim()
+            .trim_start_matches(|c: char| matches!(c, 'v' | 'V' | 't' | 'T'))
+            .trim_start_matches("ol:")
+            .trim();
+        t.parse::<u8>().ok().filter(|n| (1..=85).contains(n))
+    });
+
+    let expand_token = |raw: &str, vol_hint: Option<u8>| -> Vec<String> {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            return Vec::new();
+        }
+        // `vol:82`, `vol:9`, `v82`, `v9`
+        let lower = tok.to_ascii_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix("vol:")
+            .or_else(|| lower.strip_prefix("vol="))
+        {
+            if let Ok(v) = rest.trim().trim_matches('"').parse::<u8>() {
+                if (1..=85).contains(&v) {
+                    return vec![format!("v{:02}", v)];
+                }
+            }
+        }
+        if (tok.starts_with('v') || tok.starts_with('V'))
+            && tok[1..].chars().all(|c| c.is_ascii_digit())
+            && !tok[1..].is_empty()
+        {
+            if let Ok(v) = tok[1..].parse::<u8>() {
+                if (1..=85).contains(&v) {
+                    return vec![format!("v{:02}", v)];
+                }
+            }
+        }
+        // Strip optional `snumid:` prefix
+        let body = if lower.starts_with("snumid:") || lower.starts_with("snumid=") {
+            tok[7..].trim().trim_matches('"')
+        } else {
+            tok
+        };
+        // `T59n2216`, `T2216`, `t0262`
+        static RE_TAISHO: OnceLock<regex::Regex> = OnceLock::new();
+        let re_t =
+            RE_TAISHO.get_or_init(|| regex::Regex::new(r"(?i)^T(?:(\d{1,2})n)?(\d{1,4})([a-z]?)$").unwrap());
+        if let Some(c) = re_t.captures(body) {
+            if let Ok(num) = c[2].parse::<u16>() {
+                let mut vols = taisho_volumes_for_sutra_num(num);
+                if let Some(v_m) = c.get(1).and_then(|m| m.as_str().parse::<u8>().ok()) {
+                    if (1..=85).contains(&v_m) && !vols.contains(&v_m) {
+                        vols.insert(0, v_m);
+                    }
+                }
+                if !vols.is_empty() {
+                    return vols
+                        .into_iter()
+                        .map(|v| format!("{:04}_{:02}", num, v))
+                        .collect();
+                }
+            }
+        }
+        // `2216_59` or `2216_` or `2216`
+        if let Some((n_part, v_part)) = body.split_once('_') {
+            let digits: String = n_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                if let Ok(num) = digits.parse::<u16>() {
+                    if !v_part.is_empty() && v_part.chars().all(|c| c.is_ascii_digit()) {
+                        if let Ok(v) = v_part.parse::<u8>() {
+                            return vec![format!("{:04}_{:02}", num, v)];
+                        }
+                    }
+                    let vols = vol_hint
+                        .map(|v| vec![v])
+                        .unwrap_or_else(|| taisho_volumes_for_sutra_num(num));
+                    if !vols.is_empty() {
+                        return vols
+                            .into_iter()
+                            .map(|v| format!("{:04}_{:02}", num, v))
+                            .collect();
+                    }
+                }
+            }
+        }
+        if body.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(num) = body.parse::<u16>() {
+                let vols = vol_hint
+                    .map(|v| vec![v])
+                    .unwrap_or_else(|| taisho_volumes_for_sutra_num(num));
+                if !vols.is_empty() {
+                    return vols
+                        .into_iter()
+                        .map(|v| format!("{:04}_{:02}", num, v))
+                        .collect();
+                }
+            }
+        }
+        vec![tok.to_string()]
+    };
+
+    if let Some(w) = work {
+        for part in w.split(',') {
+            for item in expand_token(part, explicit_vol) {
+                push_unique(&mut out, item);
+            }
+        }
+    }
+    if let Some(v) = explicit_vol {
+        // Only add `vXX` if `work` didn't already pin a `NNNN_VV` in another volume,
+        // because wrap7 ORs comma-joined fq tokens!
+        if out.is_empty() {
+            push_unique(&mut out, format!("v{:02}", v));
+        }
+    }
+    for f in raw_fq {
+        for part in f.split(',') {
+            for item in expand_token(part, explicit_vol) {
+                push_unique(&mut out, item);
+            }
+        }
+    }
+    out
+}
+
 pub fn parse_shoku_page_id(stem: &str) -> Option<String> {
     let re = regex::Regex::new(r"^volume_(\d+)_page_(\d+)$").ok()?;
     let caps = re.captures(stem)?;
@@ -7012,6 +7547,36 @@ pub fn detect_source(id: &str) -> Option<&'static str> {
     }
 
     let upper = id.to_ascii_uppercase();
+
+    // RESEARCH: RS:<collection>/<relpath>
+    if upper.starts_with("RS:") && id.len() > 3 {
+        return Some("research");
+    }
+
+    // SATi (Taishō Zuzōbu): SATI:<vol>/<page> or TZ<vol>p<page> (e.g. TZ05p0834, TZ01b01p0001)
+    if upper.starts_with("SATI:") && id.len() > 5 {
+        return Some("sati");
+    }
+    if upper.starts_with("TZ") {
+        let rest = &upper[2..];
+        if let Some((vol_part, page_part)) = rest.split_once('P') {
+            if !vol_part.is_empty()
+                && !page_part.is_empty()
+                && vol_part
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+                && vol_part
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == 'B')
+                && page_part
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '-')
+            {
+                return Some("sati");
+            }
+        }
+    }
 
     // SHOKU_SHINZEN work id: SKZW{digits}. Check before the SKZ page-id rule.
     if upper.starts_with("SKZW") {
@@ -7096,9 +7661,20 @@ pub fn detect_source(id: &str) -> Option<&'static str> {
         return Some("gretil");
     }
 
-    // SAT: comma-separated digits (useid) e.g. "2,7,98,38,0"
+    // SAT: comma-separated digits (useid) e.g. "2,7,98,38,0" or SAT2018 startid e.g. "2216_,59,0567a01"
     if id.contains(',') && id.chars().all(|c| c.is_ascii_digit() || c == ',') {
         return Some("sat");
+    }
+    if id.contains("_,") || (id.matches(',').count() == 2 && id.contains('_')) {
+        let parts: Vec<&str> = id.split(',').collect();
+        if parts.len() == 3
+            && parts[0].contains('_')
+            && parts[1].chars().all(|c| c.is_ascii_digit())
+            && !parts[1].is_empty()
+            && parts[2].len() >= 5
+        {
+            return Some("sat");
+        }
     }
 
     // CBETA canon names from xml-p5; check after more specific corpus IDs.
@@ -7135,8 +7711,40 @@ mod source_detection_contract_tests {
             ("SKZW0001", "shoku_shinzen"),
             ("sa_example", "gretil"),
             ("2,7,98,38,0", "sat"),
+            ("2216_,59,0567a01", "sat"),
+            ("TZ05p0834", "sati"),
+            ("TZ01b01p0001", "sati"),
+            ("RS:OEAW/east/east_index", "research"),
         ] {
             assert_eq!(super::detect_source(id), Some(expected), "{id}");
         }
+    }
+
+    #[test]
+    fn normalizes_sat_wrap7_fq_tokens_accurately() {
+        assert_eq!(
+            super::normalize_sat_fq_list(&[], Some("9"), None),
+            vec!["v09"]
+        );
+        assert_eq!(
+            super::normalize_sat_fq_list(&["vol:82".to_string()], None, None),
+            vec!["v82"]
+        );
+        assert_eq!(
+            super::normalize_sat_fq_list(&[], None, Some("T59n2216")),
+            vec!["2216_59"]
+        );
+        assert_eq!(
+            super::normalize_sat_fq_list(&[], None, Some("2225")),
+            vec!["2225_61"]
+        );
+        assert_eq!(
+            super::normalize_sat_fq_list(&[], None, Some("T82n2577")),
+            vec!["2577_82", "2577_81"]
+        );
+        assert_eq!(
+            super::normalize_sat_fq_list(&["snumid:2582_82".to_string()], None, None),
+            vec!["2582_82"]
+        );
     }
 }

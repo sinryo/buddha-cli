@@ -5,14 +5,14 @@ use buddha_core::text_utils::{
     XML_PHRASE_GAP,
 };
 use buddha_core::{
-    build_cbeta_index, build_gretil_index, build_muktabodha_index, build_sarit_index,
-    build_shinzen_index, build_shinzen_work_catalog, build_shoku_shinzen_index,
+    build_cbeta_index, build_gretil_index, build_muktabodha_index, build_research_index,
+    build_sarit_index, build_shinzen_index, build_shinzen_work_catalog, build_shoku_shinzen_index,
     build_shoku_shinzen_work_catalog, build_tipitaka_index, cbeta_gaiji_map_fast,
     cbeta_grep_ordered, extract_cbeta_juan, extract_cbeta_juan_plain,
     extract_cbeta_plain_from_snippet, extract_shinzen_context, extract_shinzen_graphic_url,
     extract_shinzen_text, extract_text, extract_text_around_line_asymmetric, extract_text_opts,
     find_shinzen_work_by_id, find_shinzen_work_for_bibliography, find_shinzen_work_for_page,
-    gretil_grep, list_heads_cbeta, list_heads_generic, muktabodha_grep,
+    gretil_grep, list_heads_cbeta, list_heads_generic, muktabodha_grep, research_grep,
     resolve_shinzen_bibliography_for_path, sarit_grep, search_shinzen_work_catalog, shinzen_grep,
     shinzen_preferred_citation, shinzen_work_agent_view, shinzen_work_start_fetch_id,
     shoku_shinzen_grep, shoku_shinzen_preferred_citation, tipitaka_grep, GrepOrder, IndexEntry,
@@ -36,8 +36,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 use buddha_core::path_resolver::{
     buddha_home, cache_dir, cbeta_root, find_exact_file_by_name, find_tipitaka_content_for_base,
-    gretil_root, muktabodha_root, resolve_cbeta_path_by_id, resolve_gretil_path_direct,
-    resolve_muktabodha_by_id, resolve_muktabodha_path_direct, resolve_sarit_by_id,
+    gretil_root, muktabodha_root, research_root, resolve_cbeta_path_by_id,
+    resolve_gretil_path_direct, resolve_muktabodha_by_id, resolve_muktabodha_path_direct,
+    resolve_research_by_id, resolve_research_path_direct, resolve_sarit_by_id,
     resolve_sarit_path_direct, resolve_shinzen_by_id, resolve_shinzen_path_direct,
     resolve_shoku_shinzen_by_id, resolve_shoku_shinzen_path_direct, resolve_tipitaka_by_id,
     sarit_root, shinzen_kunten_tei_root, shinzen_library_available, shoku_shinzen_kunten_tei_root,
@@ -881,6 +882,32 @@ fn legacy_tools_list() -> Vec<serde_json::Value> {
             "full":{"type":"boolean"},
             "includeNotes":{"type":"boolean"}
         },"required":["query"]})),
+        // RESEARCH
+        tool("research_title_search", "Title-based search in local RESEARCH collections ($BUDDHA_DIR/RESEARCH).", json!({"type":"object","properties":{"query":{"type":"string"},"collection":{"type":"string"},"limit":{"type":"number"}},"required":["query"]})),
+        tool("research_search", "Search local RESEARCH scholarly collections by phrase or regex.", json!({"type":"object","properties":{
+            "loose":{"type":"boolean","description":"Ignore Latin diacritics and case; literal queries only."},
+            "collection":{"type":"string","description":"Optional collection filter (e.g. oeaw, wstb, bdk, 84000)."},
+            "query":{"type":"string","description":"Phrase or regex pattern to search for"},
+            "maxResults":{"type":"number","description":"Maximum number of files to return (default: 20)"},
+            "maxMatchesPerFile":{"type":"number","description":"Maximum matches per file (default: 5)"}
+        },"required":["query"]})),
+        tool("research_fetch", "Retrieve local RESEARCH document by RS:... ID or title query. Supports .txt, .md, and .xml.", json!({"type":"object","properties":{
+            "id":{"type":"string"},
+            "query":{"type":"string"},
+            "includeNotes":{"type":"boolean"},
+            "full":{"type":"boolean"},
+            "highlight":{"type":"string"},
+            "highlightRegex":{"type":"boolean"},
+            "highlightPrefix":{"type":"string"},
+            "highlightSuffix":{"type":"string"},
+            "headingsLimit":{"type":"number"},
+            "startChar":{"type":"number"},"endChar":{"type":"number"},"maxChars":{"type":"number"},
+            "page":{"type":"number"},"pageSize":{"type":"number"},
+            "lineNumber":{"type":"number"},
+            "contextBefore":{"type":"number"},
+            "contextAfter":{"type":"number"},
+            "contextLines":{"type":"number"}
+        }})),
     ]
 }
 
@@ -888,7 +915,14 @@ fn tool(name: &str, description: &str, mut input_schema: serde_json::Value) -> s
     if let Some((source, kind)) = name.rsplit_once('_') {
         if matches!(
             source,
-            "cbeta" | "tipitaka" | "gretil" | "sarit" | "muktabodha" | "shinzen" | "shoku_shinzen"
+            "cbeta"
+                | "tipitaka"
+                | "gretil"
+                | "sarit"
+                | "muktabodha"
+                | "shinzen"
+                | "shoku_shinzen"
+                | "research"
         ) && matches!(kind, "search" | "pipeline")
         {
             input_schema["properties"]["offset"] = json!({"type":"integer","minimum":0,"default":0,"description":"Skip this many sorted matching files."});
@@ -1315,6 +1349,34 @@ fn load_or_build_muktabodha_index() -> &'static Vec<IndexEntry> {
     })
 }
 
+static RESEARCH_INDEX_CACHE: OnceLock<Vec<IndexEntry>> = OnceLock::new();
+
+fn load_or_build_research_index() -> &'static Vec<IndexEntry> {
+    RESEARCH_INDEX_CACHE.get_or_init(|| {
+        let out = cache_dir().join("research-index.json");
+        if let Some(v) = load_index(&out) {
+            let missing = v
+                .iter()
+                .take(10)
+                .filter(|e| !Path::new(&e.path).exists())
+                .count();
+            let lacks_ver = v.iter().take(10).any(|e| {
+                e.meta
+                    .as_ref()
+                    .and_then(|m| m.get("indexVersion"))
+                    .map(|s| s.as_str() != "research_index_v1")
+                    .unwrap_or(true)
+            });
+            if !v.is_empty() && missing == 0 && !lacks_ver {
+                return v;
+            }
+        }
+        let entries = build_research_index(&research_root());
+        let _ = save_index(&out, &entries);
+        entries
+    })
+}
+
 struct GretilHayCache {
     hay_norm: Vec<String>,
     hay_ws: Vec<String>,
@@ -1438,6 +1500,58 @@ fn muktabodha_title_hay_cache(entries: &[IndexEntry]) -> Option<&'static GretilH
         return None;
     }
     let c = MUKTABODHA_TITLE_HAY_CACHE.get_or_init(|| {
+        let mut hay_norm: Vec<String> = Vec::with_capacity(entries.len());
+        let mut hay_ws: Vec<String> = Vec::with_capacity(entries.len());
+        let mut hay_fold: Vec<String> = Vec::with_capacity(entries.len());
+        for e in entries.iter() {
+            let meta_str = e
+                .meta
+                .as_ref()
+                .map(|m| {
+                    let mut s = String::new();
+                    for v in m.values() {
+                        if !s.is_empty() {
+                            s.push(' ');
+                        }
+                        s.push_str(v);
+                    }
+                    s
+                })
+                .unwrap_or_default();
+            let hay_all = format!("{} {} {}", e.title, e.id, meta_str);
+            hay_norm.push(buddha_core::text_utils::normalized(&hay_all));
+            hay_ws.push(buddha_core::text_utils::normalized_with_spaces(&hay_all));
+            hay_fold.push(buddha_core::text_utils::normalized_sanskrit(&hay_all));
+        }
+        GretilHayCache {
+            hay_norm,
+            hay_ws,
+            hay_fold,
+        }
+    });
+    if c.hay_norm.len() == entries.len()
+        && c.hay_ws.len() == entries.len()
+        && c.hay_fold.len() == entries.len()
+    {
+        Some(c)
+    } else {
+        None
+    }
+}
+
+static RESEARCH_TITLE_HAY_CACHE: OnceLock<GretilHayCache> = OnceLock::new();
+
+fn research_title_hay_cache(entries: &[IndexEntry]) -> Option<&'static GretilHayCache> {
+    if let Some(c) = RESEARCH_TITLE_HAY_CACHE.get() {
+        if c.hay_norm.len() == entries.len()
+            && c.hay_ws.len() == entries.len()
+            && c.hay_fold.len() == entries.len()
+        {
+            return Some(c);
+        }
+        return None;
+    }
+    let c = RESEARCH_TITLE_HAY_CACHE.get_or_init(|| {
         let mut hay_norm: Vec<String> = Vec::with_capacity(entries.len());
         let mut hay_ws: Vec<String> = Vec::with_capacity(entries.len());
         let mut hay_fold: Vec<String> = Vec::with_capacity(entries.len());
@@ -1905,8 +2019,26 @@ fn best_match_muktabodha<'a>(
     q: &str,
     limit: usize,
 ) -> Vec<ScoredHit<'a>> {
+    let hay_cache = muktabodha_title_hay_cache(entries);
+    best_match_sanskrit_cached(entries, q, limit, hay_cache)
+}
+
+fn best_match_research<'a>(
+    entries: &'a [IndexEntry],
+    q: &str,
+    limit: usize,
+) -> Vec<ScoredHit<'a>> {
+    let hay_cache = research_title_hay_cache(entries);
+    best_match_sanskrit_cached(entries, q, limit, hay_cache)
+}
+
+fn best_match_sanskrit_cached<'a>(
+    entries: &'a [IndexEntry],
+    q: &str,
+    limit: usize,
+    hay_cache: Option<&GretilHayCache>,
+) -> Vec<ScoredHit<'a>> {
     // サンスクリット向け（IAST）として GRETIL と同じ方式でスコアリング。
-    // MUKTABODHA は .txt も混ざる想定だが、タイトル/ID/メタでマッチさせる。
     let nq = normalized(q);
     let nq_ws = buddha_core::text_utils::normalized_with_spaces(q);
     let nq_nospace = nq_ws.replace(' ', "");
@@ -1914,7 +2046,6 @@ fn best_match_muktabodha<'a>(
     let q_tokens: std::collections::HashSet<String> =
         nq_ws.split_whitespace().map(|w| w.to_string()).collect();
     let has_digit = q.chars().any(|c| c.is_ascii_digit());
-    let hay_cache = muktabodha_title_hay_cache(entries);
 
     let mut top: Vec<(f32, &IndexEntry)> = Vec::with_capacity(limit.min(32));
     for (i, e) in entries.iter().enumerate() {
@@ -2424,6 +2555,41 @@ fn resolve_title_candidates_muktabodha(
     out
 }
 
+fn resolve_title_candidates_research(
+    q: &str,
+    limit_per_source: usize,
+    min_score: f32,
+    prefer_source: Option<&str>,
+) -> Vec<(f32, serde_json::Value)> {
+    if !research_root().is_dir() {
+        return Vec::new();
+    }
+    let idx = load_or_build_research_index();
+    let mut out: Vec<(f32, serde_json::Value)> = Vec::new();
+    for h in best_match_research(idx, q, limit_per_source) {
+        if h.score < min_score {
+            continue;
+        }
+        let bias = if prefer_source == Some("research") {
+            0.02
+        } else {
+            0.0
+        };
+        let v = json!({
+            "source": "research",
+            "id": &h.entry.id,
+            "title": &h.entry.title,
+            "score": h.score,
+            "path": &h.entry.path,
+            "meta": &h.entry.meta,
+            "fetch": {"tool": "research_fetch", "args": {"id": &h.entry.id}},
+            "resolvedBy": "title-index"
+        });
+        out.push((h.score + bias, v));
+    }
+    out
+}
+
 fn resolve_title_candidates_shinzen(
     q: &str,
     limit_per_source: usize,
@@ -2780,6 +2946,7 @@ fn local_source_link(
             )
         }
         "muktabodha" => (stem.as_ref().map(|s| format!("Muktabodha: {}", s)), None),
+        "research" => (stem.as_ref().map(|s| format!("Research: {}", s)), None),
         _ => (None, None),
     }
 }
@@ -3045,7 +3212,7 @@ fn handle_call(id: serde_json::Value, params: &serde_json::Value) -> serde_json:
             .or_else(|| name.strip_suffix("_pipeline"))
             .unwrap_or("")
     };
-    let indic = matches!(source, "tipitaka" | "gretil" | "sarit" | "muktabodha");
+    let indic = matches!(source, "tipitaka" | "gretil" | "sarit" | "muktabodha" | "research");
     let loose = args.get("loose").and_then(|v| v.as_bool()).unwrap_or(false);
     if indic
         && loose
@@ -3060,7 +3227,14 @@ fn handle_call(id: serde_json::Value, params: &serde_json::Value) -> serde_json:
     let mut response = handle_call_inner(id, params);
     if matches!(
         source,
-        "cbeta" | "tipitaka" | "gretil" | "sarit" | "muktabodha" | "shinzen" | "shoku_shinzen"
+        "cbeta"
+            | "tipitaka"
+            | "gretil"
+            | "sarit"
+            | "muktabodha"
+            | "shinzen"
+            | "shoku_shinzen"
+            | "research"
     ) && response
         .pointer("/result/isError")
         .and_then(|v| v.as_bool())
@@ -3133,6 +3307,7 @@ fn handle_call_inner(id: serde_json::Value, params: &serde_json::Value) -> serde
             | "gretil_search"
             | "sarit_search"
             | "muktabodha_search"
+            | "research_search"
             | "shinzen_search"
             | "shoku_shinzen_search"
     ) || (name_raw == "search"
@@ -3147,6 +3322,7 @@ fn handle_call_inner(id: serde_json::Value, params: &serde_json::Value) -> serde
                     | "muktabodha"
                     | "shinzen"
                     | "shoku_shinzen"
+                    | "research"
             )
         ));
     if let Some(query) = args_raw
@@ -3187,7 +3363,7 @@ fn handle_call_inner(id: serde_json::Value, params: &serde_json::Value) -> serde
                 .unwrap_or(default)
         };
         let value = match name_raw {
-            "verify" => buddha_core::operations::verify(
+            "verify" => buddha_core::operations::verify_with_options(
                 args_raw["id"].as_str().unwrap_or(""),
                 args_raw["quote"].as_str().unwrap_or(""),
                 args_raw.get("lb").and_then(|v| v.as_str()),
@@ -3196,6 +3372,10 @@ fn handle_call_inner(id: serde_json::Value, params: &serde_json::Value) -> serde
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize),
                 source,
+                args_raw
+                    .get("includeNotes")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             ),
             "fetch" => {
                 let ids = args_raw["ids"]
@@ -3267,6 +3447,9 @@ fn handle_call_inner(id: serde_json::Value, params: &serde_json::Value) -> serde
             if resolve_muktabodha_path_direct(&probe_id).is_some() {
                 hits.push("muktabodha");
             }
+            if resolve_research_path_direct(&probe_id).is_some() {
+                hits.push("research");
+            }
             match hits.as_slice() {
                 // Exactly one corpus owns this stem → re-dispatch to its legacy fetch
                 // and annotate the response so the caller knows how source was resolved.
@@ -3275,6 +3458,7 @@ fn handle_call_inner(id: serde_json::Value, params: &serde_json::Value) -> serde
                     let legacy_fetch = match detected {
                         "gretil" => "gretil_fetch",
                         "sarit" => "sarit_fetch",
+                        "research" => "research_fetch",
                         _ => "muktabodha_fetch",
                     };
                     let inner_params = json!({"name": legacy_fetch, "arguments": legacy_args});
@@ -3359,6 +3543,8 @@ fn handle_call_inner(id: serde_json::Value, params: &serde_json::Value) -> serde
         Some(sarit_root())
     } else if name.starts_with("muktabodha_") {
         Some(muktabodha_root())
+    } else if name.starts_with("research_") {
+        Some(research_root())
     } else {
         None
     };
@@ -3379,6 +3565,7 @@ fn handle_call_inner(id: serde_json::Value, params: &serde_json::Value) -> serde
                 "sarit": sarit_root().exists(),
                 "muktabodha": muktabodha_root().exists(),
                 "shinzen": shinzen_library_available(),
+                "research": research_root().exists(),
             });
             let version_info = json!({
                 "version": VERSION,
@@ -3639,6 +3826,7 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                         "muktabodha".to_string(),
                         "shinzen".to_string(),
                         "shoku_shinzen".to_string(),
+                        "research".to_string(),
                     ]
                 });
             let limit_per_source = args
@@ -3908,13 +4096,15 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 let do_muktabodha = sources.iter().any(|s| s == "muktabodha");
                 let do_shinzen = sources.iter().any(|s| s == "shinzen");
                 let do_shoku_shinzen = sources.iter().any(|s| s == "shoku_shinzen");
+                let do_research = sources.iter().any(|s| s == "research");
                 let jobs = (do_cbeta as usize)
                     + (do_tipitaka as usize)
                     + (do_gretil as usize)
                     + (do_sarit as usize)
                     + (do_muktabodha as usize)
                     + (do_shinzen as usize)
-                    + (do_shoku_shinzen as usize);
+                    + (do_shoku_shinzen as usize)
+                    + (do_research as usize);
                 if jobs >= 2 {
                     std::thread::scope(|scope| {
                         let h_cbeta = if do_cbeta {
@@ -4020,6 +4210,18 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                         } else {
                             None
                         };
+                        let h_research = if do_research {
+                            Some(scope.spawn(|| {
+                                resolve_title_candidates_research(
+                                    q,
+                                    limit_per_source,
+                                    min_score,
+                                    prefer,
+                                )
+                            }))
+                        } else {
+                            None
+                        };
                         if let Some(h) = h_cbeta {
                             cands_scored.extend(h.join().unwrap_or_default());
                         }
@@ -4039,6 +4241,9 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                             cands_scored.extend(h.join().unwrap_or_default());
                         }
                         if let Some(h) = h_shoku_shinzen {
+                            cands_scored.extend(h.join().unwrap_or_default());
+                        }
+                        if let Some(h) = h_research {
                             cands_scored.extend(h.join().unwrap_or_default());
                         }
                     });
@@ -4112,6 +4317,14 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                         ) {
                             cands_scored.push((score + 0.05, value));
                         }
+                    }
+                    if do_research {
+                        cands_scored.extend(resolve_title_candidates_research(
+                            q,
+                            limit_per_source,
+                            min_score,
+                            prefer,
+                        ));
                     }
                 }
             }
@@ -5176,7 +5389,7 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 fields_requested,
                 &["id", "fascnm", "fascnum", "startid", "endid", "body"],
             );
-            let fq: Vec<String> = args
+            let fq_raw: Vec<String> = args
                 .get("fq")
                 .and_then(|v| v.as_array())
                 .map(|a| {
@@ -5185,6 +5398,11 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                         .collect()
                 })
                 .unwrap_or_default();
+            let fq = buddha_core::normalize_sat_fq_list(
+                &fq_raw,
+                args.get("vol").and_then(|v| v.as_str()),
+                args.get("work").and_then(|v| v.as_str()),
+            );
             let qt = q.trim();
             let q_param = if exact && !qt.is_empty() {
                 if qt.starts_with('\"') && qt.ends_with('\"') && qt.len() >= 2 {
@@ -5501,7 +5719,7 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 fields_requested,
                 &["id", "fascnm", "startid", "endid", "body"],
             );
-            let fq: Vec<String> = args
+            let fq_raw: Vec<String> = args
                 .get("fq")
                 .and_then(|v| v.as_array())
                 .map(|a| {
@@ -5510,6 +5728,11 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                         .collect()
                 })
                 .unwrap_or_default();
+            let fq = buddha_core::normalize_sat_fq_list(
+                &fq_raw,
+                args.get("vol").and_then(|v| v.as_str()),
+                args.get("work").and_then(|v| v.as_str()),
+            );
             let start_char_opt = args
                 .get("startChar")
                 .and_then(|v| v.as_u64())
@@ -7085,6 +7308,28 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 returned_start.saturating_add(returned_len).min(total_chars)
             };
             let work_view = work.as_ref().map(shinzen_work_agent_view);
+            let vol_m = matched
+                .and_then(|entry| entry.meta.as_ref())
+                .and_then(|m| m.get("volume"))
+                .cloned()
+                .or_else(|| biblio.as_ref().map(|b| b.volume.clone()));
+            let page_m = matched
+                .and_then(|entry| entry.meta.as_ref())
+                .and_then(|m| m.get("page"))
+                .cloned()
+                .or_else(|| biblio.as_ref().map(|b| b.page.clone()));
+            let raw_img = matched
+                .and_then(|entry| entry.meta.as_ref())
+                .and_then(|m| m.get("imagePath"))
+                .cloned()
+                .or_else(|| extract_shinzen_graphic_url(&xml));
+            let (sz_img_path, sz_img_avail) =
+                buddha_core::path_resolver::resolve_shinzen_page_image(
+                    raw_img.as_deref(),
+                    vol_m.as_deref(),
+                    page_m.as_deref(),
+                    false,
+                );
             let mut meta = json!({
                 "totalLength": total_chars,
                 "returnedStart": returned_start,
@@ -7098,13 +7343,10 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 "work": work_view,
                 "preferredCitation": biblio.as_ref().map(|b| shinzen_preferred_citation(b, work.as_ref())),
                 "resolvedFromWork": resolved_from_work,
-                "volume": matched.and_then(|entry| entry.meta.as_ref()).and_then(|m| m.get("volume")).cloned(),
-                "page": matched.and_then(|entry| entry.meta.as_ref()).and_then(|m| m.get("page")).cloned(),
-                "imagePath": matched
-                    .and_then(|entry| entry.meta.as_ref())
-                    .and_then(|m| m.get("imagePath"))
-                    .cloned()
-                    .or_else(|| extract_shinzen_graphic_url(&xml)),
+                "volume": vol_m,
+                "page": page_m,
+                "imagePath": sz_img_path,
+                "imageAvailable": sz_img_avail,
                 "lineNumber": args.get("lineNumber").and_then(|v| v.as_u64()),
                 "highlighted": if highlight_count > 0 { Some(highlight_count) } else { None::<usize> },
                 "highlightPositions": if !highlight_positions.is_empty() { Some(highlight_positions) } else { None::<Vec<serde_json::Value>> },
@@ -7687,6 +7929,14 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 _ => None,
             };
             let work_view = work.as_ref().map(shinzen_work_agent_view);
+            let raw_skz_img = extract_shinzen_graphic_url(&xml);
+            let (skz_img_path, skz_img_avail) =
+                buddha_core::path_resolver::resolve_shinzen_page_image(
+                    raw_skz_img.as_deref(),
+                    volume_str,
+                    page_str,
+                    true,
+                );
             let mut meta = json!({
                 "totalLength":total_chars,
                 "returnedStart":returned_start,
@@ -7696,7 +7946,8 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 "matchedTitle": entry.map(|e| e.title.clone()),
                 "sourcePath": path.to_string_lossy(),
                 "extractionMethod":extraction_method,
-                "imagePath": extract_shinzen_graphic_url(&xml),
+                "imagePath": skz_img_path,
+                "imageAvailable": skz_img_avail,
                 "lineNumber": args.get("lineNumber").and_then(|v| v.as_u64()),
                 "volume":volume,
                 "page":page,
@@ -8286,6 +8537,322 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 content_items = vec![json!({"type":"text","text": joined})];
             }
             return json!({"jsonrpc":"2.0","id": id, "result": { "content": content_items, "_meta": meta }});
+        }
+        "research_title_search" => {
+            let q = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let col = args
+                .get("collection")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            let idx = load_or_build_research_index();
+            let filtered: Vec<IndexEntry>;
+            let slice: &[IndexEntry] = if let Some(col_name) = col {
+                filtered = idx
+                    .iter()
+                    .filter(|e| {
+                        e.meta
+                            .as_ref()
+                            .and_then(|m| m.get("collection"))
+                            .is_some_and(|c| c.eq_ignore_ascii_case(col_name))
+                    })
+                    .cloned()
+                    .collect();
+                &filtered
+            } else {
+                idx.as_slice()
+            };
+            let hits = best_match_research(slice, &q, limit);
+            let summary = hits
+                .iter()
+                .enumerate()
+                .map(|(i, h)| format!("{}. {}  {}", i + 1, h.entry.id, h.entry.title))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let results: Vec<_> = hits
+                .iter()
+                .map(|h| {
+                    json!({
+                        "id": h.entry.id,
+                        "title": h.entry.title,
+                        "path": h.entry.path,
+                        "score": h.score,
+                        "meta": h.entry.meta
+                    })
+                })
+                .collect();
+            let meta = json!({ "count": results.len(), "results": results });
+            return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": summary }], "_meta": meta }});
+        }
+        "research_fetch" => {
+            let mut matched_id: Option<String> = None;
+            let mut matched_title: Option<String> = None;
+            let mut matched_score: Option<f32> = None;
+            let mut path: PathBuf = PathBuf::new();
+
+            if let Some(id_str) = args.get("id").and_then(|v| v.as_str()) {
+                if let Some(p) = resolve_research_path_direct(id_str) {
+                    matched_id = Some(buddha_core::research_id_for_path(&research_root(), &p));
+                    path = p.clone();
+                    if let Some(idx) = RESEARCH_INDEX_CACHE.get() {
+                        if let Some(e) = idx.iter().find(|e| Path::new(&e.path) == &p) {
+                            matched_title = Some(e.title.clone());
+                        }
+                    }
+                } else {
+                    let idx = load_or_build_research_index();
+                    if let Some(p) = resolve_research_by_id(&idx, id_str) {
+                        matched_id = Some(buddha_core::research_id_for_path(&research_root(), &p));
+                        if let Some(e) = idx.iter().find(|e| Path::new(&e.path) == &p) {
+                            matched_title = Some(e.title.clone());
+                        }
+                        path = p;
+                    }
+                }
+            } else if let Some(q) = args.get("query").and_then(|v| v.as_str()) {
+                let idx = load_or_build_research_index();
+                if let Some(hit) = best_match_research(idx, q, 1).into_iter().next() {
+                    matched_title = Some(hit.entry.title.clone());
+                    matched_score = Some(hit.score);
+                    matched_id = Some(hit.entry.id.clone());
+                    path = PathBuf::from(&hit.entry.path);
+                }
+            }
+
+            if path.as_os_str().is_empty() {
+                let q = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| args.get("query").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                let idx = load_or_build_research_index();
+                let candidates =
+                    fetch_candidates_from_hits("research", &best_match_research(idx, &q, 3), false);
+                return json!({"jsonrpc":"2.0","id": id, "result": fetch_not_found_response("research", &q, candidates)});
+            }
+
+            let bytes = fs::read(&path).unwrap_or_default();
+            let xml = decode_xml_bytes(&bytes);
+            if let Some(error) = line_context_error(&xml, &args, false) {
+                return line_error_response(id, error);
+            }
+            let include_notes = args
+                .get("includeNotes")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_xml = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("xml"))
+                .unwrap_or(false);
+
+            let (text, extraction_method) =
+                if let Some(line_num) = args.get("lineNumber").and_then(|v| v.as_u64()) {
+                    let before = args
+                        .get("contextBefore")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(
+                            args.get("contextLines")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(10),
+                        ) as usize;
+                    let after = args.get("contextAfter").and_then(|v| v.as_u64()).unwrap_or(
+                        args.get("contextLines")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(100),
+                    ) as usize;
+                    let context_text = if is_xml {
+                        buddha_core::extract_xml_around_line_asymmetric(
+                            &xml,
+                            line_num as usize,
+                            before,
+                            after,
+                        )
+                    } else {
+                        extract_text_around_line_asymmetric(&xml, line_num as usize, before, after)
+                    };
+                    (
+                        context_text,
+                        format!("line-context-{}-{}-{}", line_num, before, after),
+                    )
+                } else if is_xml {
+                    (
+                        extract_text_opts(&xml, include_notes),
+                        "full-xml".to_string(),
+                    )
+                } else {
+                    (xml.clone(), "full-txt".to_string())
+                };
+
+            if let Some(error) = empty_line_context_error(&text, &extraction_method, false) {
+                return line_error_response(id, error);
+            }
+            let full_flag = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut sliced = if full_flag {
+                text.clone()
+            } else {
+                slice_text(&text, &args)
+            };
+
+            let mut highlight_count = 0usize;
+            let mut highlight_positions: Vec<serde_json::Value> = Vec::new();
+            if let Some(hpat) = args.get("highlight").and_then(|v| v.as_str()) {
+                let use_re = args
+                    .get("highlightRegex")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let hpre = args
+                    .get("highlightPrefix")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(">>> ");
+                let hsuf = args
+                    .get("highlightSuffix")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(" <<<");
+                let (decorated, count, positions) =
+                    buddha_core::text_utils::highlight_text(&sliced, hpat, use_re, hpre, hsuf);
+                sliced = decorated;
+                highlight_count = count;
+                highlight_positions = positions
+                    .into_iter()
+                    .map(|p| json!({"startChar": p.start_char, "endChar": p.end_char}))
+                    .collect();
+            }
+
+            let heads = if is_xml {
+                list_heads_generic(&xml)
+            } else {
+                Vec::new()
+            };
+            let headings_limit = args
+                .get("headingsLimit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20) as usize;
+            let (total_chars, returned_start, returned_end, truncated) =
+                fetch_page_bounds(&text, &args, full_flag, usize::MAX);
+            let mut meta = json!({
+                "totalLength": total_chars,
+                "returnedStart": returned_start,
+                "returnedEnd": returned_end,
+                "truncated": truncated,
+                "sourcePath": path.to_string_lossy(),
+                "extractionMethod": extraction_method,
+                "headingsTotal": heads.len(),
+                "headingsPreview": heads.into_iter().take(headings_limit).collect::<Vec<_>>(),
+                "matchedId": matched_id,
+                "matchedTitle": matched_title,
+                "matchedScore": matched_score,
+                "highlighted": if highlight_count > 0 { Some(highlight_count) } else { None::<usize> },
+                "highlightPositions": if !highlight_positions.is_empty() { Some(highlight_positions) } else { None::<Vec<serde_json::Value>> },
+            });
+            let (citation, source_url) =
+                local_source_link("research", matched_id.as_deref(), &path);
+            if let Some(c) = citation {
+                meta["citation"] = json!(c);
+            }
+            if let Some(u) = source_url {
+                meta["sourceUrl"] = json!(u);
+            }
+            if let Some(ns) = fetch_next_start_char(&text, &args, full_flag, usize::MAX) {
+                meta["nextStartChar"] = json!(ns);
+            }
+            return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": sliced}], "_meta": meta }});
+        }
+        "research_search" => {
+            let q_raw = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let q = buddha_core::text_utils::indic_query_pattern(
+                q_raw,
+                args.get("loose").and_then(|v| v.as_bool()).unwrap_or(false),
+            );
+            let col = args.get("collection").and_then(|v| v.as_str());
+            let max_results = args
+                .get("maxResults")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20) as usize;
+            let max_matches_per_file = args
+                .get("maxMatchesPerFile")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5) as usize;
+
+            let results = research_grep(&research_root(), &q, col, usize::MAX, max_matches_per_file);
+            let offset = args
+                .get("offset")
+                .or_else(|| args.get("offs"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let (results, total_matched) =
+                buddha_core::paginate_grep_results(results, offset, max_results);
+
+            let mut summary = format!(
+                "Found {} files with matches for '{}':\n\n",
+                results.len(),
+                q_raw
+            );
+            for (i, result) in results.iter().enumerate() {
+                summary.push_str(&format!(
+                    "{}. {} ({})\n",
+                    i + 1,
+                    result.title,
+                    result.file_id
+                ));
+                summary.push_str(&format!(
+                    "   {} matches, {}\n",
+                    result.total_matches,
+                    result
+                        .fetch_hints
+                        .total_content_size
+                        .as_deref()
+                        .unwrap_or("unknown size")
+                ));
+                for (j, m) in result.matches.iter().enumerate().take(2) {
+                    summary.push_str(&format!(
+                        "   Match {} ({}): ...{}...\n",
+                        j + 1,
+                        m.line_number
+                            .map(|line| format!("line {}", line))
+                            .unwrap_or_else(|| "location unknown".to_string()),
+                        search_snippet(&m.context)
+                            .chars()
+                            .take(100)
+                            .collect::<String>()
+                    ));
+                }
+                if result.matches.len() > 2 {
+                    summary.push_str(&format!(
+                        "   ... and {} more matches\n",
+                        result.matches.len() - 2
+                    ));
+                }
+                summary.push('\n');
+            }
+            let hl_regex = buddha_core::text_utils::indic_query_is_regex(q_raw) || (q != q_raw);
+            let mut fetch_suggestions: Vec<serde_json::Value> = Vec::new();
+            if let Some(r) = results.first() {
+                if let Some(m) = r.matches.first() {
+                    if let Some(ln) = m.line_number {
+                        fetch_suggestions.push(json!({
+                            "tool": "research_fetch",
+                            "args": {"id": r.file_id, "lineNumber": ln, "contextBefore": 2, "contextAfter": 5, "highlight": q, "highlightRegex": hl_regex},
+                            "mode": "low-cost"
+                        }));
+                    }
+                }
+            }
+            let meta = json!({
+                "searchPattern": q,
+                "totalFiles": results.len(),
+                "maxMatchesPerFile": max_matches_per_file, "offset": offset, "totalFilesMatched": total_matched, "results": results,
+                "hint": "Use research_fetch (id + lineNumber) for low-cost context",
+                "fetchSuggestions": fetch_suggestions
+            });
+            return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": summary}], "_meta": meta }});
         }
         "muktabodha_title_search" => {
             let q = args
@@ -9754,10 +10321,10 @@ fn sat_wrap7_build_url(
     if !fields.trim().is_empty() {
         base.query_pairs_mut().append_pair("fl", fields);
     }
-    for f in fq {
-        if !f.trim().is_empty() {
-            base.query_pairs_mut().append_pair("fq", f);
-        }
+    let joined_fq: Vec<&str> = fq.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if !joined_fq.is_empty() {
+        base.query_pairs_mut()
+            .append_pair("fq", &joined_fq.join(","));
     }
     base.to_string()
 }

@@ -88,7 +88,7 @@ pub(crate) fn sat_wrap7_build_url(
     rows: usize,
     offs: usize,
     fields: &str,
-    fq: &Vec<String>,
+    fq: &[String],
 ) -> String {
     let base = "https://21dzk.l.u-tokyo.ac.jp/SAT2018/wrap7.php";
     let mut url = format!(
@@ -101,10 +101,12 @@ pub(crate) fn sat_wrap7_build_url(
     if !fields.trim().is_empty() {
         url.push_str(&format!("&fl={}", urlencoding::encode(fields)));
     }
-    for f in fq {
-        if !f.trim().is_empty() {
-            url.push_str(&format!("&fq={}", urlencoding::encode(f)));
-        }
+    let joined_fq: Vec<&str> = fq.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if !joined_fq.is_empty() {
+        url.push_str(&format!(
+            "&fq={}",
+            urlencoding::encode(&joined_fq.join(","))
+        ));
     }
     url
 }
@@ -114,7 +116,7 @@ pub(crate) fn sat_wrap7_search_json(
     rows: usize,
     offs: usize,
     fields: &str,
-    fq: &Vec<String>,
+    fq: &[String],
 ) -> Option<serde_json::Value> {
     let url = sat_wrap7_build_url(q, rows, offs, fields, fq);
     crate::cmd::common::send_with_retry(
@@ -123,9 +125,9 @@ pub(crate) fn sat_wrap7_search_json(
             let txt = r.text().ok()?;
             serde_json::from_str::<serde_json::Value>(&txt).ok()
         },
-        2,
-        0,
-        |_| true,
+        3,
+        400,
+        |status| status.as_u16() == 429 || status.is_server_error(),
     )
 }
 
@@ -223,11 +225,15 @@ pub fn sat_search(
     titles_only: bool,
     fields: &str,
     fq: &Vec<String>,
+    vol: Option<&str>,
+    work: Option<&str>,
     autofetch: bool,
     start_char: Option<usize>,
     max_chars: Option<usize>,
     json: bool,
 ) -> anyhow::Result<()> {
+    let fq_norm = buddha_core::normalize_sat_fq_list(fq, vol, work);
+    let fq = &fq_norm;
     let qt = query.trim();
     let q_sent = if exact && !qt.is_empty() {
         if qt.starts_with('"') && qt.ends_with('"') && qt.len() >= 2 {
@@ -264,6 +270,7 @@ pub fn sat_search(
                 let useid = chosen.get("startid").and_then(|v| v.as_str()).unwrap_or("");
                 let url = sat_detail_build_url(useid);
                 let t = sat_fetch_cli(&url);
+                let total_chars = t.chars().count();
                 let start = start_char.unwrap_or(0);
                 let args = SliceArgs {
                     page: None,
@@ -273,6 +280,8 @@ pub fn sat_search(
                     max_chars,
                 };
                 let sliced = slice_text_cli(&t, &args);
+                let sliced_chars = sliced.chars().count();
+                let returned_end = args.end_bound(total_chars, sliced_chars);
                 if json {
                     let count = w
                         .get("response")
@@ -280,10 +289,10 @@ pub fn sat_search(
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
                     let meta = serde_json::json!({
-                        "totalLength": t.len(),
-                        "returnedStart": start,
-                        "returnedEnd": args.end_bound(t.len(), sliced.len()),
-                        "truncated": (sliced.len() as u64) < (t.len() as u64),
+                        "totalLength": total_chars,
+                        "returnedStart": start.min(total_chars),
+                        "returnedEnd": returned_end,
+                        "truncated": returned_end < total_chars,
                         "sourceUrl": url,
                         "extractionMethod": "sat-detail-extract",
                         "startidSemantics": SAT_STARTID_SEMANTICS,
@@ -430,11 +439,68 @@ pub fn sat_search(
     Ok(())
 }
 
+/// Locate all occurrences of `needle` inside SAT extracted text `t` (with CJK variant & whitespace folding).
+pub(crate) fn locate_sat_matches(
+    t: &str,
+    needle: &str,
+    context_chars: usize,
+) -> (Vec<serde_json::Value>, String, Option<String>) {
+    let q = needle.trim();
+    if q.is_empty() {
+        return (Vec::new(), String::new(), None);
+    }
+    let pat = ws_cjk_variant_fuzzy_regex_literal(q);
+    let positions = find_highlight_positions(t, &pat, true);
+    let chars: Vec<char> = t.chars().collect();
+    let total = chars.len();
+    let mut matches_json = Vec::with_capacity(positions.len());
+    let mut rendered = String::new();
+    let max_windows = 30usize;
+    for (idx, pos) in positions.iter().enumerate() {
+        let s = pos.start_char.min(total);
+        let e = pos.end_char.min(total).max(s);
+        let win_s = s.saturating_sub(context_chars);
+        let win_e = (e + context_chars).min(total);
+        let before: String = chars[win_s..s].iter().collect();
+        let matched: String = chars[s..e].iter().collect();
+        let after: String = chars[e..win_e].iter().collect();
+        let excerpt = format!("{before}>>> {matched} <<<{after}");
+        matches_json.push(serde_json::json!({
+            "index": idx + 1,
+            "startChar": s,
+            "endChar": e,
+            "matchedText": matched,
+            "windowStartChar": win_s,
+            "windowEndChar": win_e,
+            "excerpt": excerpt,
+        }));
+        if idx < max_windows {
+            rendered.push_str(&format!(
+                "[match {}/{} @ char {}..{}]\n{}\n\n",
+                idx + 1,
+                positions.len(),
+                s,
+                e,
+                excerpt
+            ));
+        }
+    }
+    if positions.len() > max_windows {
+        rendered.push_str(&format!(
+            "# ({} additional matches omitted; inspect _meta.matches with --json or fetch specific --start-char)\n",
+            positions.len() - max_windows
+        ));
+    }
+    (matches_json, rendered, Some(pat))
+}
+
 pub fn sat_fetch(
     url: Option<&String>,
     useid: Option<&String>,
     start_char: Option<usize>,
     max_chars: Option<usize>,
+    find: Option<&str>,
+    context_chars: usize,
     json: bool,
 ) -> anyhow::Result<()> {
     let url_final = if let Some(uid) = useid {
@@ -443,7 +509,73 @@ pub fn sat_fetch(
         url.cloned().unwrap_or_default()
     };
     let t = sat_fetch_cli(&url_final);
-    let start = start_char.unwrap_or(0);
+    if t.trim().is_empty() {
+        anyhow::bail!(SAT_UNREACHABLE);
+    }
+    let total_chars = t.chars().count();
+    let find_q = find.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(q) = find_q {
+        let (matches_json, rendered_windows, pat) = locate_sat_matches(&t, q, context_chars);
+        if start_char.is_none() {
+            let body = if matches_json.is_empty() {
+                let preview: String = t.chars().take(max_chars.unwrap_or(800)).collect();
+                format!(
+                    "# matches: 0 for {:?} in {} chars ({})\n# preview (chars 0..{}):\n{}",
+                    q,
+                    total_chars,
+                    url_final,
+                    preview.chars().count(),
+                    preview
+                )
+            } else {
+                let mut header = format!(
+                    "# matches: {} for {:?} in {} chars ({})\n",
+                    matches_json.len(),
+                    q,
+                    total_chars,
+                    url_final
+                );
+                if let Some(uid) = useid {
+                    if let Some(first_start) =
+                        matches_json[0].get("windowStartChar").and_then(|v| v.as_u64())
+                    {
+                        header.push_str(&format!(
+                            "# fetch wider slice: buddha sat-fetch --useid '{}' --start-char {} --max-chars 3000 --text\n",
+                            uid, first_start
+                        ));
+                    }
+                }
+                header.push('\n');
+                header.push_str(rendered_windows.trim_end());
+                header
+            };
+            if json {
+                let meta = serde_json::json!({
+                    "totalLength": total_chars,
+                    "findQuery": q,
+                    "findPattern": pat,
+                    "matchCount": matches_json.len(),
+                    "matches": matches_json,
+                    "contextChars": context_chars,
+                    "sourceUrl": url_final,
+                    "useid": useid,
+                    "extractionMethod": "sat-detail-find",
+                    "sliceSemantics": SAT_SLICE_SEMANTICS
+                });
+                let envelope = serde_json::json!({
+                    "jsonrpc":"2.0","id": serde_json::Value::Null,
+                    "result": { "content": [{"type":"text","text": body}], "_meta": meta }
+                });
+                println!("{}", serde_json::to_string(&envelope)?);
+            } else {
+                println!("{}", body);
+            }
+            return Ok(());
+        }
+    }
+
+    let start = start_char.unwrap_or(0).min(total_chars);
     let args = SliceArgs {
         page: None,
         page_size: None,
@@ -452,59 +584,68 @@ pub fn sat_fetch(
         max_chars,
     };
     let sliced = slice_text_cli(&t, &args);
+    let sliced_chars = sliced.chars().count();
+    let returned_end = args.end_bound(total_chars, sliced_chars);
+    let truncated = returned_end < total_chars;
     if json {
-        let meta = serde_json::json!({
-            "totalLength": t.len(),
+        let mut meta = serde_json::json!({
+            "totalLength": total_chars,
             "returnedStart": start,
-            "returnedEnd": args.end_bound(t.len(), sliced.len()),
-            "truncated": (sliced.len() as u64) < (t.len() as u64),
+            "returnedEnd": returned_end,
+            "truncated": truncated,
             "sourceUrl": url_final,
+            "useid": useid,
             "extractionMethod": "sat-detail-extract",
             "sliceSemantics": SAT_SLICE_SEMANTICS
         });
+        if truncated {
+            meta["nextStartChar"] = serde_json::json!(returned_end);
+        }
+        if let Some(q) = find_q {
+            let (matches_json, _, pat) = locate_sat_matches(&t, q, context_chars);
+            meta["findQuery"] = serde_json::json!(q);
+            meta["findPattern"] = serde_json::json!(pat);
+            meta["matchCount"] = serde_json::json!(matches_json.len());
+            meta["matches"] = serde_json::json!(matches_json);
+        }
         let envelope = serde_json::json!({
             "jsonrpc":"2.0","id": serde_json::Value::Null,
             "result": { "content": [{"type":"text","text": sliced}], "_meta": meta }
         });
         println!("{}", serde_json::to_string(&envelope)?);
     } else {
+        if crate::text_mode() {
+            let label = useid.map(|s| s.as_str()).unwrap_or(url_final.as_str());
+            println!(
+                "# {}  (chars {}-{} of {})",
+                label, start, returned_end, total_chars
+            );
+        }
         println!("{}", sliced);
+        if crate::text_mode() && truncated {
+            println!(
+                "# truncated: chars {}-{} of {}; continue with --start-char {} (or locate terms across full fascicle with --find \"<term>\")",
+                start, returned_end, total_chars, returned_end
+            );
+        }
     }
     Ok(())
 }
 
 pub fn sat_detail(
     useid: &str,
+    key: &str,
     start_char: Option<usize>,
     max_chars: Option<usize>,
-    _json: bool,
+    json: bool,
 ) -> anyhow::Result<()> {
-    let url = sat_detail_build_url(useid);
-    let t = sat_fetch_cli(&url);
-    let start = start_char.unwrap_or(0);
-    let args = SliceArgs {
-        page: None,
-        page_size: None,
-        start_char: Some(start),
-        end_char: None,
-        max_chars,
+    let uid = useid.to_string();
+    let find = if key.trim().is_empty() {
+        None
+    } else {
+        Some(key)
     };
-    let sliced = slice_text_cli(&t, &args);
-    let meta = serde_json::json!({
-        "totalLength": t.len(),
-        "returnedStart": start,
-        "returnedEnd": args.end_bound(t.len(), sliced.len()),
-        "truncated": (sliced.len() as u64) < (t.len() as u64),
-        "sourceUrl": url,
-        "extractionMethod": "sat-detail-extract",
-        "sliceSemantics": SAT_SLICE_SEMANTICS
-    });
-    let envelope = serde_json::json!({
-        "jsonrpc":"2.0","id": serde_json::Value::Null,
-        "result": { "content": [{"type":"text","text": sliced}], "_meta": meta }
-    });
-    println!("{}", serde_json::to_string(&envelope)?);
-    Ok(())
+    sat_fetch(None, Some(&uid), start_char, max_chars, find, 300, json)
 }
 
 pub fn sat_pipeline(
@@ -513,10 +654,14 @@ pub fn sat_pipeline(
     offs: usize,
     fields: &str,
     fq: &Vec<String>,
+    vol: Option<&str>,
+    work: Option<&str>,
     start_char: Option<usize>,
     max_chars: Option<usize>,
     json: bool,
 ) -> anyhow::Result<()> {
+    let fq_norm = buddha_core::normalize_sat_fq_list(fq, vol, work);
+    let fq = &fq_norm;
     let fields_used =
         sat_wrap7_ensure_fields(fields, &["id", "fascnm", "startid", "endid", "body"]);
     let wrap = sat_wrap7_search_json(query, rows, offs, &fields_used, fq);
@@ -594,7 +739,10 @@ pub fn sat_pipeline(
                 end_char: None,
                 max_chars,
             };
+            let total_chars = t.chars().count();
             let sliced = slice_text_cli(&t, &args);
+            let sliced_chars = sliced.chars().count();
+            let returned_end = args.end_bound(total_chars, sliced_chars);
             if json {
                 let count = jsonv
                     .get("response")
@@ -602,10 +750,10 @@ pub fn sat_pipeline(
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 let meta = serde_json::json!({
-                    "totalLength": t.len(),
-                    "returnedStart": start,
-                    "returnedEnd": args.end_bound(t.len(), sliced.len()),
-                    "truncated": (sliced.len() as u64) < (t.len() as u64),
+                    "totalLength": total_chars,
+                    "returnedStart": start.min(total_chars),
+                    "returnedEnd": returned_end,
+                    "truncated": returned_end < total_chars,
                     "sourceUrl": url,
                     "extractionMethod": "sat-detail-extract",
                     "startidSemantics": SAT_STARTID_SEMANTICS,

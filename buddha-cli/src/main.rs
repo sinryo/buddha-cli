@@ -1,7 +1,8 @@
 use buddha_core::path_resolver::{
     cache_dir, cbeta_root, find_exact_file_by_name, find_tipitaka_content_for_base, gretil_root,
-    muktabodha_root, resolve_cbeta_path_by_id, resolve_gretil_by_id, resolve_gretil_path_direct,
-    resolve_muktabodha_by_id, resolve_muktabodha_path_direct, resolve_sarit_by_id,
+    muktabodha_root, research_root, resolve_cbeta_path_by_id, resolve_gretil_by_id,
+    resolve_gretil_path_direct, resolve_muktabodha_by_id, resolve_muktabodha_path_direct,
+    resolve_research_by_id, resolve_research_path_direct, resolve_sarit_by_id,
     resolve_sarit_path_direct, resolve_shinzen_by_id, resolve_shinzen_path_direct,
     resolve_shoku_shinzen_by_id, resolve_shoku_shinzen_path_direct, resolve_tipitaka_by_id,
     sarit_root, shinzen_kunten_tei_root, shinzen_library_available, shoku_shinzen_kunten_tei_root,
@@ -10,8 +11,9 @@ use buddha_core::path_resolver::{
 use buddha_core::text_utils::compute_match_score_sanskrit;
 use buddha_core::text_utils::{compute_match_score_precomputed, normalized, PrecomputedQuery};
 use buddha_core::{
-    build_cbeta_index, build_gretil_index, build_index, build_muktabodha_index, build_sarit_index,
-    build_shinzen_index, build_shoku_shinzen_index, build_tipitaka_index, extract_text,
+    build_cbeta_index, build_gretil_index, build_index, build_muktabodha_index,
+    build_research_index, build_sarit_index, build_shinzen_index, build_shoku_shinzen_index,
+    build_tipitaka_index, extract_text,
 };
 use clap::{CommandFactory, Parser, Subcommand};
 use serde::Serialize;
@@ -156,6 +158,7 @@ fn long_version() -> &'static str {
         - SARIT (Search and Retrieval of Indic Texts)\n\
         - MUKTABODHA (Sanskrit digital library)\n\
         - 真言宗全書 (SHINZEN) and 続真言宗全書 (SHOKU_SHINZEN)\n\
+        - Research (local scholarly editions, journals, bibliographies under $BUDDHA_DIR/RESEARCH)\n\
         - SAT (SAT Daizōkyō Text Database)\n\
         - 浄土宗全書 (Jodo Shu Zensho — online)\n\
         - Tibetan corpora: Adarsha + BUDA (online)\n\n\
@@ -200,11 +203,11 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Search installed local corpora concurrently; script-selects corpora unless --source all.
-    #[command(after_help = "Online corpora: sat-search / jozen-search / tibetan-search.")]
+    #[command(after_help = "Online corpora: sat-search / sati-search / jozen-search / tibetan-search.")]
     Search {
         #[arg(long)]
         query: String,
-        #[arg(long, value_parser=["all","local","cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","sat","jozen"])]
+        #[arg(long, value_parser=["all","local","cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","research","sat","sati","jozen"])]
         source: Option<String>,
         #[arg(long, default_value_t = 20)]
         max_results: usize,
@@ -217,7 +220,7 @@ enum Commands {
     },
     /// Fetch local texts by ID prefix, or up to ten IDs with per-ID locations.
     #[command(
-        after_help = "ROUTING: T/X/B… -> cbeta; DN/MN/SN/AN/KN -> tipitaka; SZ/SZW -> shinzen; SKZ/SKZW -> shoku-shinzen. Use --source for other local corpora.
+        after_help = "ROUTING: T/X/B… -> cbeta; DN/MN/SN/AN/KN -> tipitaka; SZ/SZW -> shinzen; SKZ/SKZW -> shoku-shinzen; RS: -> research. Use --source for other local corpora.
 LOCATIONS: ID@lb or ID:line.
 SINGLE-ID FLAGS: --lb, --line-number, --context-before, --context-after, --max-chars, --start-char, --text, --json (see the corpus fetch help for details).
 EXAMPLES:
@@ -254,6 +257,9 @@ EXAMPLES:
         line_number: Option<usize>,
         #[arg(long)]
         source: Option<String>,
+        /// Include inline <note> text (e.g. CBETA warichu 夾注) when verifying
+        #[arg(long)]
+        include_notes: bool,
     },
     /// Initialize data: download corpora and build search indices.
     ///
@@ -551,6 +557,116 @@ EXAMPLES:
         /// Query string (regular expression)
         #[arg(long)]
         query: String,
+        /// Ignore Latin diacritics and case (literal queries only).
+        #[arg(long)]
+        loose: bool,
+        /// Maximum number of files to return
+        #[arg(long, default_value_t = 20, aliases = ["limit", "rows"])]
+        max_results: usize,
+        /// Number of matching files to skip in the sorted results
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Maximum matches per file
+        #[arg(long, default_value_t = 5)]
+        max_matches_per_file: usize,
+        /// Output JSON
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+        json: bool,
+    },
+    /// Search local RESEARCH scholarly collections by title/ID (index-based, offline).
+    ///
+    /// Related: research-fetch, research-search
+    #[command(
+        after_help = "EXAMPLES:\n  buddha research-title-search --query \"Dharmakirti\" --json"
+    )]
+    ResearchTitleSearch {
+        /// Query string
+        #[arg(long)]
+        query: String,
+        /// Optional collection filter (e.g. oeaw, wstb, bdk, 84000)
+        #[arg(long)]
+        collection: Option<String>,
+        /// Max results
+        #[arg(long, default_value_t = 10, aliases = ["max-results", "rows"])]
+        limit: usize,
+        /// Output JSON
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+        json: bool,
+    },
+    /// Fetch local RESEARCH scholarly document by RS:... ID or title query.
+    ///
+    /// Related: research-title-search, research-search
+    #[command(after_help = "EXAMPLES:\n  buddha research-fetch --id \"RS:OEAW/east/east_index\" --line-number 1 --json")]
+    ResearchFetch {
+        /// Document ID (RS:<collection>/<relpath>) or file stem
+        #[arg(long, required_unless_present = "query")]
+        id: Option<String>,
+        /// Alternative: search query to pick best match
+        #[arg(long)]
+        query: Option<String>,
+        /// Include <note> text (XML only)
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+        include_notes: bool,
+        /// Return full text (no slicing)
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+        full: bool,
+        /// Highlight string/regex pattern
+        #[arg(long)]
+        highlight: Option<String>,
+        /// Interpret highlight as regex
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+        highlight_regex: bool,
+        /// Highlight prefix
+        #[arg(long)]
+        highlight_prefix: Option<String>,
+        /// Highlight suffix
+        #[arg(long)]
+        highlight_suffix: Option<String>,
+        /// Headings preview limit (XML only)
+        #[arg(long, default_value_t = 20)]
+        headings_limit: usize,
+        /// Pagination: start char (inclusive)
+        #[arg(long)]
+        start_char: Option<usize>,
+        /// Pagination: end char (exclusive)
+        #[arg(long)]
+        end_char: Option<usize>,
+        /// Pagination: max chars
+        #[arg(long)]
+        max_chars: Option<usize>,
+        /// Pagination: page index
+        #[arg(long)]
+        page: Option<usize>,
+        /// Pagination: page size
+        #[arg(long)]
+        page_size: Option<usize>,
+        /// Target line number for context extraction
+        #[arg(long)]
+        line_number: Option<usize>,
+        /// Number of lines before target line (default: 2)
+        #[arg(long, default_value_t = 2)]
+        context_before: usize,
+        /// Number of lines after target line (default: 5)
+        #[arg(long, default_value_t = 5)]
+        context_after: usize,
+        /// Number of lines before/after target line (deprecated, use context_before/context_after)
+        #[arg(long)]
+        context_lines: Option<usize>,
+        /// Output JSON
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+        json: bool,
+    },
+    /// Search local RESEARCH scholarly collections by phrase or regex (offline full-text search).
+    ///
+    /// Related: research-title-search, research-fetch
+    #[command(after_help = "EXAMPLES:\n  buddha research-search --query \"Prajñākaragupta\" --collection oeaw --json")]
+    ResearchSearch {
+        /// Query string (regular expression or phrase)
+        #[arg(long)]
+        query: String,
+        /// Optional collection filter (e.g. oeaw, wstb, bdk, 84000)
+        #[arg(long)]
+        collection: Option<String>,
         /// Ignore Latin diacritics and case (literal queries only).
         #[arg(long)]
         loose: bool,
@@ -1127,7 +1243,7 @@ EXAMPLES:
         #[arg(long)]
         query: String,
         /// Corpora to search (default: all). Comma-separated.
-        #[arg(long, value_delimiter = ',', value_parser = ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen"])]
+        #[arg(long, value_delimiter = ',', value_parser = ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "research"])]
         sources: Vec<String>,
         /// Max candidates per source
         #[arg(long, default_value_t = 5)]
@@ -1136,7 +1252,7 @@ EXAMPLES:
         #[arg(long, default_value_t = 10, aliases = ["max-results", "rows"])]
         limit: usize,
         /// Prefer this source (slight score boost)
-        #[arg(long, value_parser = ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen"])]
+        #[arg(long, value_parser = ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "research"])]
         prefer_source: Option<String>,
         /// Minimum score threshold (0.0–1.0)
         #[arg(long, default_value_t = 0.1)]
@@ -1341,9 +1457,9 @@ EXAMPLES:
     /// Queries the SAT2018 Solr search API. Returns titles, fascicle info.
     /// Use --autofetch to pick best match and fetch detail.
     ///
-    /// Related: sat-fetch, sat-detail, sat-pipeline
+    /// Related: sat-fetch, sat-detail, sat-pipeline, sati-search (Taishō Zuzōbu vols 1–12)
     #[command(
-        after_help = "EXAMPLES:\n  buddha sat-search --query \"般若\" --json\n  buddha sat-search --query \"法華\" --autofetch --json"
+        after_help = "EXAMPLES:\n  buddha sat-search --query \"般若\" --json\n  buddha sat-search --query \"十劫\" --vol 82 --text\n  buddha sat-search --query \"十六王子\" --work T59n2216 --text\n  buddha sat-search --query \"法華\" --autofetch --json"
     )]
     SatSearch {
         /// Query string
@@ -1364,9 +1480,15 @@ EXAMPLES:
         /// Fields to return (wrap7 `fl`), comma-separated. `startid` is the SAT detail useid for the containing text/fascicle; not a match-level line anchor. Default excludes body.
         #[arg(long, default_value = "id,fascnm,fascnum,startid,endid")]
         fields: String,
-        /// Filter queries (wrap7 `fq`). Repeatable.
+        /// Filter queries (wrap7 `fq`, e.g. v82, vol:82, T59n2216, 2216_59, 續諸宗部). Repeatable.
         #[arg(long)]
         fq: Vec<String>,
+        /// Filter by Taishō volume (1..85, e.g. --vol 82 or --vol 09)
+        #[arg(long)]
+        vol: Option<String>,
+        /// Filter by Taishō work ID or sutra number (e.g. --work T59n2216, --work 2225, --work 2582_82)
+        #[arg(long, alias = "snumid")]
+        work: Option<String>,
         /// Auto run pipeline (pick best title and fetch detail)
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         autofetch: bool,
@@ -1383,7 +1505,9 @@ EXAMPLES:
     /// Fetch SAT text detail by URL or useid (online).
     ///
     /// Related: sat-search, sat-detail, sat-pipeline
-    #[command(after_help = "EXAMPLES:\n  buddha sat-fetch --useid \"SAT12345\" --json")]
+    #[command(
+        after_help = "EXAMPLES:\n  buddha sat-fetch --useid \"2216_,59,0567a01\" --find \"十六王子\" --text\n  buddha sat-fetch --useid \"2216_,59,0567a01\" --start-char 74000 --max-chars 3000 --text"
+    )]
     SatFetch {
         /// SAT detail page URL.
         #[arg(long)]
@@ -1397,6 +1521,12 @@ EXAMPLES:
         /// Maximum number of characters to return.
         #[arg(long)]
         max_chars: Option<usize>,
+        /// Locate all occurrences of a phrase across the entire fetched fascicle (with CJK variant folding) and return context windows + exact char offsets.
+        #[arg(long, aliases = ["query", "highlight"])]
+        find: Option<String>,
+        /// Context characters before and after each --find match (default: 300).
+        #[arg(long, default_value_t = 300)]
+        context_chars: usize,
         /// Output JSON
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         json: bool,
@@ -1441,6 +1571,12 @@ EXAMPLES:
         /// Filter queries (wrap7 `fq`), repeatable
         #[arg(long)]
         fq: Vec<String>,
+        /// Filter by Taishō volume (1..85)
+        #[arg(long)]
+        vol: Option<String>,
+        /// Filter by Taishō work ID or sutra number (e.g. T59n2216, 2225)
+        #[arg(long, alias = "snumid")]
+        work: Option<String>,
         /// Slice offset in extracted SAT detail text; not an offset into sat-search body and not a match offset.
         #[arg(long)]
         start_char: Option<usize>,
@@ -1449,6 +1585,58 @@ EXAMPLES:
         max_chars: Option<usize>,
         /// Output JSON (MCP envelope)
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = true)]
+        json: bool,
+    },
+    /// Search SATi 大正新脩大蔵経図像部 (Taishō Zuzōbu vols. 1–12 / T86–T97 equivalent + 16 besshi) via IIIF manifests.
+    ///
+    /// Related: sati-fetch, sat-search
+    #[command(
+        after_help = "EXAMPLES:\n  buddha sati-search --query \"法華\" --text\n  buddha sati-search --query \"覚禅鈔\" --vol 05 --text\n  buddha sati-search --vol 09 --toc --text"
+    )]
+    SatiSearch {
+        /// Work or iconographic section query (variant-insensitive, e.g. 覚禅鈔, 阿娑縛抄, 別尊雑記, 図像抄, 法華)
+        #[arg(long)]
+        query: Option<String>,
+        /// Filter by Zuzōbu volume (01..12, T86..T97, or besshi like 01b01)
+        #[arg(long)]
+        vol: Option<String>,
+        /// List table-of-contents / work section spans in the selected volume(s)
+        #[arg(long)]
+        toc: bool,
+        /// List individual matching page canvases instead of grouped section spans
+        #[arg(long)]
+        pages: bool,
+        /// Maximum entries to return
+        #[arg(long, default_value_t = 30, aliases = ["max-results", "rows"])]
+        limit: usize,
+        /// Output JSON (MCP envelope)
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+        json: bool,
+    },
+    /// Fetch a SATi 大正新脩大蔵経図像部 page entry and optionally download its CC BY-SA 4.0 IIIF JPEG for visual inspection.
+    ///
+    /// Related: sati-search
+    #[command(
+        after_help = "EXAMPLES:\n  buddha sati-fetch --id TZ05p0834 --download --text\n  buddha sati-fetch --vol 05 --page 10 --download --text"
+    )]
+    SatiFetch {
+        /// Page ID (e.g. TZ05p0834, TZ05p0859-0860, TZ01b01p0001)
+        #[arg(long)]
+        id: Option<String>,
+        /// Zuzōbu volume (01..12, T86..T97, or besshi)
+        #[arg(long)]
+        vol: Option<String>,
+        /// Page number or spread token (e.g. 834, 0859-0860)
+        #[arg(long)]
+        page: Option<String>,
+        /// Download JPEG scan to ~/.buddha/cache/sati/images/ and print `# image: <path>`
+        #[arg(long)]
+        download: bool,
+        /// IIIF JPEG width in pixels (default: 2000; 0 = full original resolution)
+        #[arg(long, default_value_t = 2000)]
+        width: usize,
+        /// Output JSON (MCP envelope)
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         json: bool,
     },
     /// Search Tipitaka (Pali Canon, romanized) titles (index-based, offline).
@@ -1572,6 +1760,15 @@ EXAMPLES:
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Build RESEARCH index under ~/.buddha/cache/research-index.json
+    ResearchIndex {
+        /// Root directory of RESEARCH (default ~/.buddha/RESEARCH)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Output path (default ~/.buddha/cache/research-index.json)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Build SHINZEN index under ~/.buddha/cache/shinzen-index.json
     ShinzenIndex {
         /// Root directory of SHINZEN kunten TEI XML files (default ~/.buddha/SHINZEN/kunten_tei_xml)
@@ -1592,7 +1789,7 @@ EXAMPLES:
     },
     /// Rebuild search indexes (deletes cache JSON first)
     IndexRebuild {
-        /// Source to rebuild: cbeta | tipitaka | sarit | muktabodha | shinzen | all
+        /// Source to rebuild: cbeta | tipitaka | sarit | muktabodha | shinzen | research | all
         #[arg(long, default_value = "all")]
         source: String,
     },
@@ -1831,6 +2028,7 @@ fn fetch_command_for_id(id: &str) -> Option<&'static str> {
         "gretil" => Some("gretil-fetch"),
         "jozen" => Some("jozen-fetch"),
         "sat" => Some("sat-fetch"),
+        "sati" => Some("sati-fetch"),
         _ => None,
     }
 }
@@ -1949,10 +2147,12 @@ fn normalize_argv(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> 
                 | "gretil-fetch"
                 | "sarit-fetch"
                 | "muktabodha-fetch"
+                | "research-fetch"
                 | "tipitaka-fetch"
                 | "shinzen-fetch"
                 | "shoku-shinzen-fetch"
                 | "tibetan-fetch"
+                | "sati-fetch"
         );
         let takes_query = sub.ends_with("-search")
             || sub.ends_with("-pipeline")
@@ -1991,6 +2191,7 @@ fn run_cli() -> i32 {
         Commands::GretilSearch { query, loose, .. }
         | Commands::SaritSearch { query, loose, .. }
         | Commands::MuktabodhaSearch { query, loose, .. }
+        | Commands::ResearchSearch { query, loose, .. }
         | Commands::TipitakaSearch { query, loose, .. }
         | Commands::GretilPipeline { query, loose, .. } => Some((query, loose)),
         _ => None,
@@ -2012,6 +2213,7 @@ fn run_cli() -> i32 {
         | Commands::GretilSearch { query, .. }
         | Commands::SaritSearch { query, .. }
         | Commands::MuktabodhaSearch { query, .. }
+        | Commands::ResearchSearch { query, .. }
         | Commands::ShinzenSearch { query, .. }
         | Commands::ShokuShinzenSearch { query, .. } => Some(query.as_str()),
         _ => None,
@@ -2061,6 +2263,9 @@ fn run_cli() -> i32 {
         Commands::MuktabodhaTitleSearch { .. }
         | Commands::MuktabodhaFetch { .. }
         | Commands::MuktabodhaSearch { .. } => Some(("Muktabodha", muktabodha_root())),
+        Commands::ResearchTitleSearch { .. }
+        | Commands::ResearchFetch { .. }
+        | Commands::ResearchSearch { .. } => Some(("Research", research_root())),
         Commands::ShinzenTitleSearch { .. }
         | Commands::ShinzenFetch { .. }
         | Commands::ShinzenSearch { .. }
@@ -2158,13 +2363,15 @@ fn run_cli() -> i32 {
                 lb,
                 line_number,
                 source,
+                include_notes,
             } => {
-                let value = buddha_core::operations::verify(
+                let value = buddha_core::operations::verify_with_options(
                     &id,
                     &quote,
                     lb.as_deref(),
                     line_number,
                     source.as_deref(),
+                    include_notes,
                 )
                 .map_err(anyhow::Error::msg)?;
                 cmd::common::print_operation(value, should_output_json(global_json, false))?;
@@ -2517,6 +2724,82 @@ fn run_cli() -> i32 {
                     should_output_json(global_json, json),
                 )?;
             }
+            Commands::ResearchTitleSearch {
+                query,
+                collection,
+                limit,
+                json,
+            } => {
+                cmd_research::research_title_search(
+                    &query,
+                    collection.as_deref(),
+                    limit,
+                    should_output_json(global_json, json),
+                )?;
+            }
+            Commands::ResearchFetch {
+                id,
+                query,
+                include_notes,
+                full,
+                highlight,
+                highlight_regex,
+                highlight_prefix,
+                highlight_suffix,
+                headings_limit,
+                start_char,
+                end_char,
+                max_chars,
+                page,
+                page_size,
+                line_number,
+                context_before,
+                context_after,
+                context_lines,
+                json,
+            } => {
+                let tmp = Commands::ResearchFetch {
+                    id,
+                    query,
+                    include_notes,
+                    full,
+                    highlight,
+                    highlight_regex,
+                    highlight_prefix,
+                    highlight_suffix,
+                    headings_limit,
+                    start_char,
+                    end_char,
+                    max_chars,
+                    page,
+                    page_size,
+                    line_number,
+                    context_before,
+                    context_after,
+                    context_lines,
+                    json: should_output_json(global_json, json),
+                };
+                cmd_research::research_fetch(&tmp)?;
+            }
+            Commands::ResearchSearch {
+                query,
+                collection,
+                loose,
+                max_results,
+                offset,
+                max_matches_per_file,
+                json,
+            } => {
+                cmd_research::research_search(
+                    &query,
+                    collection.as_deref(),
+                    loose,
+                    max_results,
+                    offset,
+                    max_matches_per_file,
+                    should_output_json(global_json, json),
+                )?;
+            }
             Commands::SaritTitleSearch { query, limit, json } => {
                 cmd_sarit::sarit_title_search(
                     &query,
@@ -2790,6 +3073,8 @@ fn run_cli() -> i32 {
                 titles_only,
                 fields,
                 fq,
+                vol,
+                work,
                 autofetch,
                 start_char,
                 max_chars,
@@ -2804,6 +3089,8 @@ fn run_cli() -> i32 {
                     titles_only,
                     &fields,
                     &fq,
+                    vol.as_deref(),
+                    work.as_deref(),
                     autofetch,
                     start_char,
                     max_chars,
@@ -2816,24 +3103,34 @@ fn run_cli() -> i32 {
                 useid,
                 start_char,
                 max_chars,
+                find,
+                context_chars,
                 json,
             } => {
                 let json = should_output_json(global_json, json);
                 if url.is_none() && useid.is_none() {
                     anyhow::bail!("sat-fetch requires --useid or --url");
                 }
-                cmd::sat::sat_fetch(url.as_ref(), useid.as_ref(), start_char, max_chars, json)?;
+                cmd::sat::sat_fetch(
+                    url.as_ref(),
+                    useid.as_ref(),
+                    start_char,
+                    max_chars,
+                    find.as_deref(),
+                    context_chars,
+                    json,
+                )?;
                 return Ok(());
             }
             Commands::SatDetail {
                 useid,
-                key: _,
+                key,
                 start_char,
                 max_chars,
                 json,
             } => {
                 let json = should_output_json(global_json, json);
-                cmd::sat::sat_detail(&useid, start_char, max_chars, json)?;
+                cmd::sat::sat_detail(&useid, &key, start_char, max_chars, json)?;
                 return Ok(());
             }
             Commands::SatPipeline {
@@ -2842,13 +3139,60 @@ fn run_cli() -> i32 {
                 offs,
                 fields,
                 fq,
+                vol,
+                work,
                 start_char,
                 max_chars,
                 json,
             } => {
                 let json = should_output_json(global_json, json);
                 cmd::sat::sat_pipeline(
-                    &query, rows, offs, &fields, &fq, start_char, max_chars, json,
+                    &query,
+                    rows,
+                    offs,
+                    &fields,
+                    &fq,
+                    vol.as_deref(),
+                    work.as_deref(),
+                    start_char,
+                    max_chars,
+                    json,
+                )?;
+            }
+            Commands::SatiSearch {
+                query,
+                vol,
+                toc,
+                pages,
+                limit,
+                json,
+            } => {
+                let json = should_output_json(global_json, json);
+                cmd::sati::sati_search(
+                    query.as_deref(),
+                    vol.as_deref(),
+                    toc,
+                    pages,
+                    limit,
+                    json,
+                )?;
+            }
+            Commands::SatiFetch {
+                id,
+                vol,
+                page,
+                download,
+                width,
+                json,
+            } => {
+                let json = should_output_json(global_json, json);
+                cmd::sati::sati_fetch(
+                    id.as_deref(),
+                    vol.as_deref(),
+                    page.as_deref(),
+                    download,
+                    width,
+                    json,
                 )?;
             }
             Commands::CbetaIndex { root, out } => {
@@ -2929,6 +3273,23 @@ fn run_cli() -> i32 {
                 let entries = build_muktabodha_index(&base);
                 let outp =
                     out.unwrap_or(default_buddha().join("cache").join("muktabodha-index.json"));
+                if let Some(parent) = outp.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&outp, serde_json::to_vec(&entries)?)?;
+                println!(
+                    "{}",
+                    serde_json::to_string(&IndexResult {
+                        count: entries.len(),
+                        out: outp.to_string_lossy().as_ref()
+                    })?
+                );
+            }
+            Commands::ResearchIndex { root, out } => {
+                let base = root.unwrap_or_else(research_root);
+                let entries = build_research_index(&base);
+                let outp =
+                    out.unwrap_or(default_buddha().join("cache").join("research-index.json"));
                 if let Some(parent) = outp.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -3043,6 +3404,9 @@ fn run_cli() -> i32 {
                 if src == "shinzen" || src == "all" {
                     let _ = fs::remove_file(cache.join("shinzen-index.json"));
                 }
+                if src == "research" || src == "all" {
+                    let _ = fs::remove_file(cache.join("research-index.json"));
+                }
 
                 // Call individual index commands
                 if src == "cbeta" || src == "all" {
@@ -3116,6 +3480,28 @@ fn run_cli() -> i32 {
                     } else {
                         summary.insert(
                             "shinzen".to_string(),
+                            serde_json::json!("skipped:not-installed"),
+                        );
+                    }
+                }
+                if src == "research" || src == "all" {
+                    if research_root().is_dir() {
+                        progress!("[rebuild] Running research-index...");
+                        let cli_path = std::env::current_exe()?;
+                        let ok = run(
+                            cli_path.to_string_lossy().as_ref(),
+                            &["research-index"],
+                            None,
+                        );
+                        if ok {
+                            rebuilt.push("research");
+                            summary.insert("research".to_string(), serde_json::json!("completed"));
+                        } else {
+                            eprintln!("[error] RESEARCH index rebuild failed");
+                        }
+                    } else {
+                        summary.insert(
+                            "research".to_string(),
                             serde_json::json!("skipped:not-installed"),
                         );
                     }
@@ -3340,6 +3726,7 @@ fn run_cli() -> i32 {
                     ("muktabodha", muktabodha_root()),
                     ("shinzen", shinzen_kunten_tei_root()),
                     ("shoku_shinzen", shoku_shinzen_kunten_tei_root()),
+                    ("research", research_root()),
                 ];
                 let ready = binaries
                     .iter()
@@ -3441,7 +3828,7 @@ fn run_cli() -> i32 {
                         .iter()
                         .map(|name| base.join(name)),
                     );
-                    println!("SHINZEN and SHOKU_SHINZEN are preserved, including symlinks and their targets.");
+                    println!("SHINZEN, SHOKU_SHINZEN, and RESEARCH are preserved, including symlinks and their targets.");
                 }
                 for path in &targets {
                     if fs::symlink_metadata(path).is_ok() {
@@ -3907,6 +4294,33 @@ pub(crate) fn load_or_build_muktabodha_index_cli() -> Vec<buddha_core::IndexEntr
     entries
 }
 
+pub(crate) fn load_or_build_research_index_cli() -> Vec<buddha_core::IndexEntry> {
+    let out = cache_dir().join("research-index.json");
+    if let Ok(b) = std::fs::read(&out) {
+        if let Ok(v) = serde_json::from_slice::<Vec<buddha_core::IndexEntry>>(&b) {
+            let missing = v
+                .iter()
+                .take(10)
+                .filter(|e| !std::path::Path::new(&e.path).exists())
+                .count();
+            let lacks_ver = v.iter().take(10).any(|e| {
+                e.meta
+                    .as_ref()
+                    .and_then(|m| m.get("indexVersion"))
+                    .map(|s| s.as_str() != "research_index_v1")
+                    .unwrap_or(true)
+            });
+            if !v.is_empty() && missing == 0 && !lacks_ver {
+                return v;
+            }
+        }
+    }
+    let entries = build_research_index(&research_root());
+    let _ = std::fs::create_dir_all(cache_dir());
+    let _ = std::fs::write(&out, serde_json::to_vec(&entries).unwrap_or_default());
+    entries
+}
+
 // directory scans are provided by buddha_core::path_resolver
 
 pub(crate) fn resolve_tipitaka_path(id: Option<&str>, query: Option<&str>) -> PathBuf {
@@ -4087,6 +4501,24 @@ pub(crate) fn resolve_muktabodha_path_cli(id: Option<&str>, query: Option<&str>)
         }
     } else if let Some(q) = query {
         let idx = load_or_build_muktabodha_index_cli();
+        if let Some(hit) = best_match_gretil(&idx, q, 1).into_iter().next() {
+            return PathBuf::from(&hit.entry.path);
+        }
+    }
+    PathBuf::new()
+}
+
+pub(crate) fn resolve_research_path_cli(id: Option<&str>, query: Option<&str>) -> PathBuf {
+    if let Some(id_str) = id {
+        if let Some(p) = resolve_research_path_direct(id_str) {
+            return p;
+        }
+        let idx = load_or_build_research_index_cli();
+        if let Some(p) = resolve_research_by_id(&idx, id_str) {
+            return p;
+        }
+    } else if let Some(q) = query {
+        let idx = load_or_build_research_index_cli();
         if let Some(hit) = best_match_gretil(&idx, q, 1).into_iter().next() {
             return PathBuf::from(&hit.entry.path);
         }
@@ -4308,8 +4740,9 @@ pub(crate) fn sniff_xml_encoding(head: &[u8]) -> Option<String> {
 //
 mod cmd;
 use cmd::{
-    cbeta as cmd_cbeta, gretil as cmd_gretil, muktabodha as cmd_muktabodha, sarit as cmd_sarit,
-    shinzen as cmd_shinzen, shoku_shinzen as cmd_shoku_shinzen, tipitaka as cmd_tipitaka,
+    cbeta as cmd_cbeta, gretil as cmd_gretil, muktabodha as cmd_muktabodha,
+    research as cmd_research, resolve as _, sarit as cmd_sarit, shinzen as cmd_shinzen,
+    shoku_shinzen as cmd_shoku_shinzen, tipitaka as cmd_tipitaka,
 };
 
 #[cfg(test)]
