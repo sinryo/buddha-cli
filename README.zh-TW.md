@@ -26,6 +26,8 @@
 主要特點:
 
 - 已知文本 ID 時可直接擷取，這是最快路徑。
+- 透過 PHOTON 概念的階層加速（倒排索引 `*-inv.bin`、預正規化串流 `*-norm.bin`、無正規表示式 Indic `--loose` 比對、可選常駐 `buddha daemon`），本機搜尋可達 5–10ms 級別，批次多查詢 `batch-search` 最高可加速 17 倍。
+- `buddha outline <ID> --query <關鍵詞>` 可先掌握卷／品結構與各節命中分布再精準 `fetch`；`cbeta-search --sort smart` 優先呈現主要經論並降低純校勘記命中。
 - 一次 `search` 就能搜尋所有已安裝的本機語料庫；引用前可用 `verify` 核對原文。
 - 搜尋結果包含行錨點與可執行的 `nextActions`（舊格式為 `_meta.fetchSuggestions`），方便以少量 token 接續擷取。
 - CBETA 搜尋會正規化常見新舊字形，讓現代表記也較容易命中大藏經本文。
@@ -166,13 +168,32 @@ buddha muktabodha-fetch --id "<file-stem>" --max-chars 4000 --json
 只有題名或別名時尋找 ID：
 
 ```bash
+buddha resolve --query "法華経" --fast --json
 buddha resolve --query "法華経" --json
 buddha cbeta-title-search --query "楞伽經" --json
 buddha tipitaka-title-search --query "dn 1" --json
 buddha gretil-title-search --query "vajracchedika" --json
 ```
 
-`resolve` 依序排列已確認的直接 ID、通稱、別名與對照表項目、題名完全相符、題名部分相符；`score` 介於 0 與 1 之間。
+`resolve` 依序排列已確認的直接 ID、通稱、別名與對照表項目、題名完全相符、題名部分相符；`score` 介於 0 與 1 之間。加上 `--fast` 可在直接 ID／通稱／對照表以確信度 1.0 命中時立即回傳。
+
+高速與階層閱讀指令：
+
+```bash
+# 常駐 PHOTON mmap 索引，透明加速後續 CLI 搜尋
+buddha daemon start --background
+buddha daemon status
+buddha daemon stop
+
+# 共用 mmap 平行執行多組查詢
+buddha --text batch-search --source cbeta --queries "応無所住而生其心,色即是空,即身成仏"
+
+# 先看經文卷／品大綱與關鍵詞分布，再精準擷取段落
+buddha --text outline T09n0262 --query "方便" --depth 2
+
+# 依大正藏層級、本文與校勘比例及密度綜合排序
+buddha --text cbeta-search --query "応無所住而生其心" --sort smart --max-results 5
+```
 
 搜尋單一語料庫並擷取上下文：
 
@@ -232,13 +253,15 @@ Tibetan fetch 依後端而定。Adarsha 可用 `kdb + sutra/voltext + page` 取�
 buddha init
 buddha doctor --verbose
 buddha index-rebuild --source all
+buddha photon-rebuild --source all
 buddha bloom-rebuild --source all
+buddha daemon start --background
 buddha schema
 buddha schema --command cbeta-fetch
 buddha version
 ```
 
-`index-rebuild` 會一併更新 `$BUDDHA_DIR/cache` 下的二進位標題索引快取（`*-index.bin`）與記憶體映射 Bloom 搜尋過濾器（`*-bloom.bin`）。如需除錯或停用 Bloom 過濾器，可設定 `BUDDHA_DISABLE_BLOOM=1`。
+`index-rebuild` 會一併更新 `$BUDDHA_DIR/cache` 下的二進位標題索引快取（`*-index.bin`）、PHOTON 倒排索引／預正規化串流（`*-inv.bin`、`*-norm.bin`）與記憶體映射 Bloom 搜尋過濾器（`*-bloom.bin`）。如需除錯可設 `BUDDHA_DISABLE_PHOTON=1`、`BUDDHA_DISABLE_BLOOM=1` 或 `BUDDHA_NO_DAEMON=1`。
 
 ## AI 代理使用模式
 
@@ -326,6 +349,9 @@ $BUDDHA_DIR/
 |------|------|
 | `BUDDHA_JSON=1` | 強制 CLI JSON 輸出 |
 | `BUDDHA_TEXT=1` | 強制易讀的文字輸出（同 `--text`） |
+| `BUDDHA_NO_DAEMON=1` | 略過執行中的 `buddha daemon` 直接執行 |
+| `BUDDHA_DISABLE_PHOTON=1` | 停用 PHOTON 倒排索引與正規化串流（除錯用） |
+| `BUDDHA_DISABLE_BLOOM=1` | 停用 PHOTON 與 Bloom 過濾器（除錯用） |
 | `BUDDHA_DEBUG=1` | 簡易 MCP debug log |
 | `BUDDHA_UNIFIED_TOOLS=0` | 公開 legacy MCP tools 而非 unified tools |
 | `BUDDHA_MCP_DIAGNOSTIC_TOOLS=1` | 在 MCP 工具清單中列出 `info` 與 `profile` |
@@ -374,7 +400,7 @@ golden 輸出包含 CLI version，因此 release bump 時 `tasks/golden/*/versio
 
 ## 釋出
 
-目前釋出版本：`0.7.0`
+目前釋出版本：`1.1.0`
 
 版本號反映位置：
 
@@ -392,13 +418,13 @@ golden 輸出包含 CLI version，因此 release bump 時 `tasks/golden/*/versio
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # 建立 commit、push branch、建立 v0.7.0 tag、push tag、建立 GitHub Release
-scripts/release.sh 1.0.0 --push --tag --release --auto-notes
+scripts/release.sh 1.1.0 --push --tag --release --auto-notes
 
 # 使用 CHANGELOG 而非 GitHub generated notes
-scripts/release.sh 1.0.0 --push --tag --release
+scripts/release.sh 1.1.0 --push --tag --release
 ```
 
-注意：`scripts/release.sh` 會執行 `git add -A` 並 commit。若工作區有無關變更，會被一起納入；執行前請務必檢查 worktree。
+注意：`scripts/release.sh` 只會明確 stage 並 commit 版本管理檔案；執行前仍請檢查 worktree 狀態。
 
 ## 授權
 

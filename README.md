@@ -26,6 +26,8 @@ Languages: English | [日本語](README.ja.md) | [繁體中文](README.zh-TW.md)
 Core strengths:
 
 - Direct ID fetch is the fastest path when the text ID is known.
+- PHOTON-inspired vertical acceleration (`*-inv.bin` inverted postings, `*-norm.bin` pre-normalized streams, zero-regex Indic `--loose` matching, and optional Unix-socket `buddha daemon`) enables sub-10ms local search and 17x faster multi-query `batch-search` across 4.5GB+ of corpora.
+- Hierarchical `buddha outline <ID> --query <focus>` maps sutra chapters/headings and hit density before fetching passages, and `cbeta-search --sort smart` prioritizes primary sūtras over apparatus-only hits.
 - One `search` covers every installed local corpus, and `verify` checks a quotation against the source before you cite it.
 - Search results include line anchors and executable `nextActions` (legacy `_meta.fetchSuggestions`) for low-token follow-up fetches.
 - CBETA search normalizes common old/new CJK variants so modern forms still find Taisho text.
@@ -166,13 +168,32 @@ Line-context fetches return 2 lines before and 5 after by default (`--context-be
 Find an ID when you only know a title or alias:
 
 ```bash
+buddha resolve --query "法華経" --fast --json
 buddha resolve --query "法華経" --json
 buddha cbeta-title-search --query "楞伽經" --json
 buddha tipitaka-title-search --query "dn 1" --json
 buddha gretil-title-search --query "vajracchedika" --json
 ```
 
-`resolve` ranks verified direct IDs first, then common names, aliases and crosswalk entries, then exact and partial title matches; `score` is between 0 and 1.
+`resolve` ranks verified direct IDs first, then common names, aliases and crosswalk entries, then exact and partial title matches; `score` is between 0 and 1. Add `--fast` to return immediately when a direct ID, common name, or crosswalk entry resolves with confidence 1.0.
+
+High-throughput & hierarchical reading commands:
+
+```bash
+# Keep PHOTON mmaps warm in RAM (transparently speeds up subsequent CLI searches)
+buddha daemon start --background
+buddha daemon status
+buddha daemon stop
+
+# Run multiple queries concurrently in one invocation over shared mmaps
+buddha --text batch-search --source cbeta --queries "応無所住而生其心,色即是空,即身成仏"
+
+# Inspect chapter/juan structure and per-section hit density before fetching passages
+buddha --text outline T09n0262 --query "方便" --depth 2
+
+# Rank CBETA hits by Taishō canon tier + primary-vs-apparatus ratio + density
+buddha --text cbeta-search --query "応無所住而生其心" --sort smart --max-results 5
+```
 
 Search one corpus and fetch context:
 
@@ -232,13 +253,15 @@ Admin and discovery:
 buddha init
 buddha doctor --verbose
 buddha index-rebuild --source all
+buddha photon-rebuild --source all
 buddha bloom-rebuild --source all
+buddha daemon start --background
 buddha schema
 buddha schema --command cbeta-fetch
 buddha version
 ```
 
-`index-rebuild` also updates the binary title-index sidecars (`*-index.bin`) and memory-mapped Bloom search filters (`*-bloom.bin`) under `$BUDDHA_DIR/cache`. Set `BUDDHA_DISABLE_BLOOM=1` to bypass Bloom filtering for debugging.
+`index-rebuild` also updates the binary title-index sidecars (`*-index.bin`), PHOTON inverted/normalized accelerators (`*-inv.bin`, `*-norm.bin`), and memory-mapped Bloom search filters (`*-bloom.bin`) under `$BUDDHA_DIR/cache`. Set `BUDDHA_DISABLE_PHOTON=1` or `BUDDHA_DISABLE_BLOOM=1` to bypass accelerators for debugging, or `BUDDHA_NO_DAEMON=1` to bypass a running daemon.
 
 ## Agent Usage Pattern
 
@@ -326,6 +349,9 @@ Useful environment variables:
 |----------|---------|
 | `BUDDHA_JSON=1` | Force CLI JSON output |
 | `BUDDHA_TEXT=1` | Force readable text output, same as `--text` |
+| `BUDDHA_NO_DAEMON=1` | Bypass a running `buddha daemon` socket and execute directly |
+| `BUDDHA_DISABLE_PHOTON=1` | Bypass PHOTON `*-inv.bin` / `*-norm.bin` accelerators for debugging |
+| `BUDDHA_DISABLE_BLOOM=1` | Bypass both PHOTON and Bloom filter accelerators for debugging |
 | `BUDDHA_DEBUG=1` | Minimal MCP debug logging |
 | `BUDDHA_UNIFIED_TOOLS=0` | Expose legacy MCP tools instead of unified tools |
 | `BUDDHA_MCP_DIAGNOSTIC_TOOLS=1` | List `info` and `profile` in the MCP tool list |
@@ -374,7 +400,7 @@ Golden output includes the CLI version, so a release bump can intentionally chan
 
 ## Release
 
-Current release version: `0.7.0`.
+Current release version: `1.1.0`.
 
 Version numbers live in:
 
@@ -392,10 +418,10 @@ Release helper:
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # Create commit, push branch, create v0.7.0 tag, push tag, create GitHub Release with generated notes
-scripts/release.sh 1.0.0 --push --tag --release --auto-notes
+scripts/release.sh 1.1.0 --push --tag --release --auto-notes
 
 # Use CHANGELOG notes instead of GitHub generated notes
-scripts/release.sh 1.0.0 --push --tag --release
+scripts/release.sh 1.1.0 --push --tag --release
 ```
 
 Important: `scripts/release.sh` runs `git add -A` and commits. Review the working tree before using it, especially when unrelated changes are present.

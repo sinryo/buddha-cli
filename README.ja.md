@@ -26,6 +26,8 @@
 主な特徴:
 
 - テキストIDが分かっている場合は直接取得が最速です。
+- PHOTON 着想の階層検索アクセラレータ（転置索引 `*-inv.bin`、事前正規化ストリーム `*-norm.bin`、ゼロ正規表現 Indic `--loose` マッチャ、任意の常駐 `buddha daemon`）により、全8コーパス横断でも 5〜10ms 級のローカル検索と最大 17 倍高速な並列 `batch-search` を実現します。
+- `buddha outline <ID> --query <語句>` で章・巻構造と箇所別ヒット密度を確認してからピンポイントに `fetch` でき、`cbeta-search --sort smart` で校勘記のみの一致を下げつつ主要経論を上位に表示します。
 - 一度の `search` で導入済みのローカルコーパスをまとめて検索でき、引用は `verify` で本文と照らしてから使えます。
 - 検索結果には行アンカーと実行可能な `nextActions`（旧形式は `_meta.fetchSuggestions`）が含まれ、少ないトークンで続けて取得できます。
 - CBETA検索では新旧字体などの CJK 異体字を正規化し、現代表記でも本文に届きやすくしています。
@@ -166,13 +168,32 @@ buddha muktabodha-fetch --id "<file-stem>" --max-chars 4000 --json
 題名や通称から ID を探す場合:
 
 ```bash
+buddha resolve --query "法華経" --fast --json
 buddha resolve --query "法華経" --json
 buddha cbeta-title-search --query "楞伽經" --json
 buddha tipitaka-title-search --query "dn 1" --json
 buddha gretil-title-search --query "vajracchedika" --json
 ```
 
-`resolve` は、確認済みの直接 ID、通称・別名・対照表の項目、題名の完全一致、題名の部分一致の順に候補を並べます。`score` は0から1の値です。
+`resolve` は、確認済みの直接 ID、通称・別名・対照表の項目、題名の完全一致、題名の部分一致の順に候補を並べます。`score` は0から1の値です。`--fast` を付けると、直接 ID・通称・対照表で確信度 1.0 が確定した時点で即座に返します。
+
+高速検索・階層読込コマンド:
+
+```bash
+# PHOTON mmap 索引を常駐させて以降の CLI 検索を透過的に高速化
+buddha daemon start --background
+buddha daemon status
+buddha daemon stop
+
+# 複数クエリを共有 mmap 上で並列一括検索
+buddha --text batch-search --source cbeta --queries "応無所住而生其心,色即是空,即身成仏"
+
+# 長大な経典の巻・品構成と語句ヒット分布を把握してから該当箇所を fetch
+buddha --text outline T09n0262 --query "方便" --depth 2
+
+# 大正蔵階層・本文/校勘比率・出現密度の複合スコアで正典を上位表示
+buddha --text cbeta-search --query "応無所住而生其心" --sort smart --max-results 5
+```
 
 一つのコーパスを検索し、前後の本文を取得する:
 
@@ -232,13 +253,15 @@ Tibetan fetch はバックエンド依存です。Adarsha は `kdb + sutra/volte
 buddha init
 buddha doctor --verbose
 buddha index-rebuild --source all
+buddha photon-rebuild --source all
 buddha bloom-rebuild --source all
+buddha daemon start --background
 buddha schema
 buddha schema --command cbeta-fetch
 buddha version
 ```
 
-`index-rebuild` は `$BUDDHA_DIR/cache` 配下のバイナリタイトル索引（`*-index.bin`）およびメモリマップ Bloom 検索フィルタ（`*-bloom.bin`）もあわせて更新します。デバッグ等で Bloom フィルタを無効化する場合は `BUDDHA_DISABLE_BLOOM=1` を指定してください。
+`index-rebuild` は `$BUDDHA_DIR/cache` 配下のバイナリタイトル索引（`*-index.bin`）、PHOTON 転置索引・事前正規化ストリーム（`*-inv.bin`・`*-norm.bin`）、およびメモリマップ Bloom 検索フィルタ（`*-bloom.bin`）もあわせて更新します。デバッグ等で無効化する場合は `BUDDHA_DISABLE_PHOTON=1`・`BUDDHA_DISABLE_BLOOM=1`、常駐デーモンを迂回する場合は `BUDDHA_NO_DAEMON=1` を指定してください。
 
 ## AI エージェント向けの使い方
 
@@ -326,6 +349,9 @@ $BUDDHA_DIR/
 |------|------|
 | `BUDDHA_JSON=1` | CLI JSON 出力を強制 |
 | `BUDDHA_TEXT=1` | 読みやすいテキスト出力を強制（`--text` と同じ） |
+| `BUDDHA_NO_DAEMON=1` | 起動中の `buddha daemon` を迂回して直接実行 |
+| `BUDDHA_DISABLE_PHOTON=1` | PHOTON 転置索引・正規化ストリームを無効化（デバッグ用） |
+| `BUDDHA_DISABLE_BLOOM=1` | PHOTON および Bloom フィルタを無効化（デバッグ用） |
 | `BUDDHA_DEBUG=1` | 簡易 MCP debug log |
 | `BUDDHA_UNIFIED_TOOLS=0` | unified tools ではなく legacy MCP tools を公開 |
 | `BUDDHA_MCP_DIAGNOSTIC_TOOLS=1` | MCP のツール一覧に `info` と `profile` を出す |
@@ -374,7 +400,7 @@ golden 出力には CLI version も含まれるため、release bump では `tas
 
 ## リリース
 
-現在のリリースバージョン: `0.7.0`
+現在のリリースバージョン: `1.1.0`
 
 バージョン番号の反映先:
 
@@ -392,13 +418,13 @@ golden 出力には CLI version も含まれるため、release bump では `tas
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # commit、branch push、v0.7.0 tag、tag push、GitHub Release を作成
-scripts/release.sh 1.0.0 --push --tag --release --auto-notes
+scripts/release.sh 1.1.0 --push --tag --release --auto-notes
 
 # GitHub generated notes ではなく CHANGELOG を release notes に使う
-scripts/release.sh 1.0.0 --push --tag --release
+scripts/release.sh 1.1.0 --push --tag --release
 ```
 
-注意: `scripts/release.sh` は `git add -A` して commit します。無関係な変更があると巻き込むため、実行前に worktree を必ず確認してください。
+注意: `scripts/release.sh` はバージョン管理対象ファイルだけを明示的に stage して commit します。実行前に worktree の状態を確認してください。
 
 ## ライセンス
 

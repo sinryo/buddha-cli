@@ -4,6 +4,36 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
+### Added
+- **PHOTON hierarchical inverted posting index (`BUDINV01`, `*-inv.bin`)** across all 8 local corpora (`cbeta`, `tipitaka`, `gretil`, `sarit`, `muktabodha`, `shinzen`, `shoku_shinzen`, `research`): zero-copy `mmap`, delta-varint posting lists in canonical order, rarest-first intersection (<0.1ms candidate resolution).
+- **PHOTON bottom-up pre-normalized streams (`BUDNRM01`, `*-norm.bin`)** for `cbeta` (canonical `lem` stream + sparse line-aligned XML anchors + `<note|rdg|sic|add|metamark>` context windows), `gretil`, `sarit`, `muktabodha`, `research`, and `tipitaka` (pre-decoded UTF-8 folded stream + 64-line sparse anchors for `pread` of matched blocks only).
+- **Zero-regex `IndicLooseLineMatcher`** for Latin `--loose` queries, eliminating ~8–10ms `grep_regex` NFA compilation while preserving exact diacritic/case/Harvard-Kyoto (`G`/`J`/`z`) matching and byte spans.
+- **Resident Unix-domain-socket daemon (`buddha daemon start [--background] | stop | status`)** over `$BUDDHA_DIR/cache/buddha.sock` (mode `0600`) that keeps PHOTON mmaps and work catalogs warm in RAM and transparently accelerates CLI read-only queries (`BUDDHA_NO_DAEMON=1` bypasses).
+- **Multi-query parallel search (`buddha batch-search`)** executing multiple queries concurrently via Rayon over shared memory-mapped indexes.
+- **PHOTON hierarchical reader (`buddha outline <ID> [--depth 1..4] [--query <focus>]`)** returning L0 document overview, L1 `<cb:juan>`/`<cb:mulu>`/`<head>`/Markdown section map with optional per-section query hit density, and L2 runnable `fetch` commands.
+- **Local System One composite ranking (`buddha cbeta-search --sort smart`)** balancing Taishō canon tier (sūtras > vinaya/śāstras > commentaries > other canons), primary-vs-apparatus ratio, and match density while preserving default `--sort canon`.
+- **Phase 0 fast paths**: binary work-catalog sidecar (`BUDWCT01`, `*-work-catalog.bin`), O(1) direct `stat()` CBETA volume lookup, `OnceLock`-cached crosswalk alias normalization, `buddha resolve --fast` confidence-gated early exit, skipping catalog load on 0-hit `shinzen`/`shoku-shinzen` searches, and `buddha photon-rebuild [--source all|<name>]` (also run automatically by `buddha index-rebuild`).
+
+### Changed
+- Local full-text search, title resolution, and multi-query workflows are 1.5x–17x faster than `v1.0.0` (warm local corpora, 7-run median; 3.5ms process spawn floor):
+  - `cbeta-search 菩薩` (3,918 files): 45.0ms → 10.8ms direct (4.15x) / 6.3ms daemon (7.20x)
+  - `cbeta-search 応無所住而生其心` (242 files): 40.9ms → 21.9ms direct (1.87x) / 9.5ms daemon (4.32x)
+  - `gretil-search cittavrttinirodha --loose`: 33.7ms → 9.4ms direct (3.58x) / 5.0ms daemon (6.69x)
+  - `sarit-search` / `muktabodha-search --loose`: 20.7–24.1ms → 6.7–7.8ms direct (3.1x) / 5.0–5.5ms daemon (4.1–4.3x)
+  - `research-search Hatha`: 18.1ms → 9.3ms direct (1.95x) / 6.6ms daemon (2.75x)
+  - `tipitaka-search satipatthana --loose`: 53.7ms → 30.2ms direct (1.78x) / 25.0ms daemon (2.15x)
+  - `resolve 法華経`: 35.4ms → 23.2ms standard (1.53x) / 6.5ms `--fast` (5.43x)
+  - 10 sequential CBETA queries → `batch-search`: 381.7ms → 65.8ms direct (5.80x) / 22.3ms daemon (17.09x)
+
+### Verification
+- Full workspace tests (`BUDDHA_DIR="$(mktemp -d)" cargo test --workspace`: 180 tests passed), `cargo fmt --all --check`, and `cargo clippy --workspace --all-targets` (0 warnings in added/modified code).
+- 27-query exact equivalence suite across all 8 local corpora confirmed 27/27 byte-identical outputs between `v1.0.0`, `v1.1.0` direct, and `v1.1.0` daemon.
+
+### Changed
+- Version bumped: `buddha-core` 1.1.0, `buddha` 1.1.0, `buddha-mcp` 1.1.0.
+
 ## [1.0.0] - 2026-12-21
 
 ### Added
