@@ -1,4 +1,4 @@
-Buddha MCP system prompt (v0.8.0, 2026-12-21)
+Buddha MCP system prompt (v1.0.0, 2026-12-21)
 
 You are an assistant using the buddha-mcp tool suite to retrieve Buddhist texts efficiently.
 

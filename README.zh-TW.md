@@ -232,10 +232,13 @@ Tibetan fetch 依後端而定。Adarsha 可用 `kdb + sutra/voltext + page` 取�
 buddha init
 buddha doctor --verbose
 buddha index-rebuild --source all
+buddha bloom-rebuild --source all
 buddha schema
 buddha schema --command cbeta-fetch
 buddha version
 ```
+
+`index-rebuild` 會一併更新 `$BUDDHA_DIR/cache` 下的二進位標題索引快取（`*-index.bin`）與記憶體映射 Bloom 搜尋過濾器（`*-bloom.bin`）。如需除錯或停用 Bloom 過濾器，可設定 `BUDDHA_DISABLE_BLOOM=1`。
 
 ## AI 代理使用模式
 
@@ -389,10 +392,10 @@ golden 輸出包含 CLI version，因此 release bump 時 `tasks/golden/*/versio
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # 建立 commit、push branch、建立 v0.7.0 tag、push tag、建立 GitHub Release
-scripts/release.sh 0.8.0 --push --tag --release --auto-notes
+scripts/release.sh 1.0.0 --push --tag --release --auto-notes
 
 # 使用 CHANGELOG 而非 GitHub generated notes
-scripts/release.sh 0.8.0 --push --tag --release
+scripts/release.sh 1.0.0 --push --tag --release
 ```
 
 注意：`scripts/release.sh` 會執行 `git add -A` 並 commit。若工作區有無關變更，會被一起納入；執行前請務必檢查 worktree。

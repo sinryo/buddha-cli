@@ -232,10 +232,13 @@ Tibetan fetch はバックエンド依存です。Adarsha は `kdb + sutra/volte
 buddha init
 buddha doctor --verbose
 buddha index-rebuild --source all
+buddha bloom-rebuild --source all
 buddha schema
 buddha schema --command cbeta-fetch
 buddha version
 ```
+
+`index-rebuild` は `$BUDDHA_DIR/cache` 配下のバイナリタイトル索引（`*-index.bin`）およびメモリマップ Bloom 検索フィルタ（`*-bloom.bin`）もあわせて更新します。デバッグ等で Bloom フィルタを無効化する場合は `BUDDHA_DISABLE_BLOOM=1` を指定してください。
 
 ## AI エージェント向けの使い方
 
@@ -389,10 +392,10 @@ golden 出力には CLI version も含まれるため、release bump では `tas
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # commit、branch push、v0.7.0 tag、tag push、GitHub Release を作成
-scripts/release.sh 0.8.0 --push --tag --release --auto-notes
+scripts/release.sh 1.0.0 --push --tag --release --auto-notes
 
 # GitHub generated notes ではなく CHANGELOG を release notes に使う
-scripts/release.sh 0.8.0 --push --tag --release
+scripts/release.sh 1.0.0 --push --tag --release
 ```
 
 注意: `scripts/release.sh` は `git add -A` して commit します。無関係な変更があると巻き込むため、実行前に worktree を必ず確認してください。

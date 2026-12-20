@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-21
+
+### Added
+- Memory-mapped split Bloom filter search accelerators (`BUDBLM02`, `*-bloom.bin`) across all 8 local corpora (`cbeta`, `tipitaka`, `gretil`, `sarit`, `muktabodha`, `shinzen`, `shoku_shinzen`, `research`) with zero-false-negative CJK (unigram + 3-stream bigram across `<note>`/`<rdg>`/`<sic>`/`<corr>`) and Indic/Research (2/3-gram + dedicated 4-gram) layouts, plus `buddha bloom-rebuild [--source all|<name>]`, automatic integration in `buddha index-rebuild`, and `BUDDHA_DISABLE_BLOOM=1` diagnostic bypass.
+- Zero-copy pre-normalized binary title index sidecars (`BUDIDX02`, `*-index.bin`) auto-validated against `*-index.json` mtime and length, used by `resolve`, `cbeta-title-search`, `doctor` (read-only sample paths), CLI loaders, and MCP index loaders.
+- Zero-regex SIMD XML phrase matcher (`XmlPhraseEngine`) and `memchr::memmem` required-character `PhrasePrefilter` for CBETA and SHINZEN/SHOKU_SHINZEN phrase searches.
+
+### Changed
+- Full-text search, cross-corpus search, title resolution, work-catalog search, and `doctor` are 2x–72x faster on warm local corpora while returning identical hits, counts, citations, and ordering:
+  - `shoku-shinzen-search` 467.5ms → 6.5ms (72x), `shinzen-search` 548.1ms → 26.8ms (20x), CJK cross-corpus `search` 1,035.4ms → 45.0ms (23x)
+  - `tipitaka-search --loose` 62.6ms → 4.3ms (14.5x), `cbeta-search` miss 80.7ms → 6.4ms (12.7x) / hit 123.8ms → 40.4ms (3.1x), Latin cross-corpus `search --loose` 162.0ms → 59.2ms (2.7x)
+  - `resolve` 253–262ms → 19–32ms (8–14x), `cbeta-title-search` 72.8ms → 7.7ms (9.5x), `doctor --json` 40.0ms → 4.4ms (9.1x), `shinzen-work-catalog` 28.7ms → 5.9ms (4.9x)
+- Deferred CBETA header `<title level="m">` and `fs::metadata` reads via `cbeta_grep_ordered_page` to only the returned page slice across CLI, MCP, and unified `search_all`.
+- Eliminated per-file regex recompilation (`parse_shinzen_volume_page`, `parse_shinzen_catalog_volume`, `shinzen_work_start_fetch_id`, `parse_shoku_page_id`, `operations.rs` helpers), removed `Mutex` contention in `collect_xml_paths`, reused thread-local ripgrep `Searcher` instances, compacted `indic_query_pattern(..., loose=true)` character classes, and parallelized title scoring with `rayon` and sorted `Vec<u16>` bigram Jaccard.
+- Version bumped: `buddha-core` 1.0.0, `buddha` 1.0.0, `buddha-mcp` 1.0.0.
+
+### Verification
+- Full workspace tests (`BUDDHA_DIR="$(mktemp -d)" cargo test --workspace`), `cargo fmt --all --check`, and `cargo clippy --workspace --all-targets` passed.
+- 25-query exact equivalence suite across all 8 local corpora confirmed 25/25 identical results between pre-optimization v0.8.0, v1.0.0 with Bloom, and v1.0.0 with `BUDDHA_DISABLE_BLOOM=1`.
+
 ## [0.8.0] - 2026-12-21
 
 ### Added

@@ -232,10 +232,13 @@ Admin and discovery:
 buddha init
 buddha doctor --verbose
 buddha index-rebuild --source all
+buddha bloom-rebuild --source all
 buddha schema
 buddha schema --command cbeta-fetch
 buddha version
 ```
+
+`index-rebuild` also updates the binary title-index sidecars (`*-index.bin`) and memory-mapped Bloom search filters (`*-bloom.bin`) under `$BUDDHA_DIR/cache`. Set `BUDDHA_DISABLE_BLOOM=1` to bypass Bloom filtering for debugging.
 
 ## Agent Usage Pattern
 
@@ -389,10 +392,10 @@ Release helper:
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # Create commit, push branch, create v0.7.0 tag, push tag, create GitHub Release with generated notes
-scripts/release.sh 0.8.0 --push --tag --release --auto-notes
+scripts/release.sh 1.0.0 --push --tag --release --auto-notes
 
 # Use CHANGELOG notes instead of GitHub generated notes
-scripts/release.sh 0.8.0 --push --tag --release
+scripts/release.sh 1.0.0 --push --tag --release
 ```
 
 Important: `scripts/release.sh` runs `git add -A` and commits. Review the working tree before using it, especially when unrelated changes are present.
