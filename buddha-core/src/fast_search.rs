@@ -11,7 +11,7 @@ use crate::text_utils::{
     normalized_with_spaces, score_precomputed_slices, score_sanskrit_precomputed_slices,
     PrecomputedQuery, PrecomputedSanskritQuery, XML_PHRASE_GAP,
 };
-use crate::IndexEntry;
+use crate::{IndexEntry, ShinzenWorkCatalog, ShinzenWorkEntry, ShinzenWorkRange};
 use memchr::memmem;
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -696,6 +696,185 @@ pub fn load_index_entries_fast(json_path: &Path) -> Option<Vec<IndexEntry>> {
     Some(entries)
 }
 
+const WCT_MAGIC: &[u8; 8] = b"BUDWCT01";
+
+fn put_opt_str(buf: &mut Vec<u8>, s: &Option<String>) {
+    match s {
+        None => buf.push(0),
+        Some(v) => {
+            buf.push(1);
+            put_str(buf, v);
+        }
+    }
+}
+
+fn get_opt_str(data: &[u8], pos: &mut usize) -> Option<Option<String>> {
+    if *pos >= data.len() {
+        return None;
+    }
+    let tag = data[*pos];
+    *pos += 1;
+    if tag == 0 {
+        Some(None)
+    } else if tag == 1 {
+        Some(Some(get_str(data, pos)?))
+    } else {
+        None
+    }
+}
+
+fn put_str_vec(buf: &mut Vec<u8>, items: &[String]) {
+    put_u32(buf, items.len() as u32);
+    for s in items {
+        put_str(buf, s);
+    }
+}
+
+fn get_str_vec(data: &[u8], pos: &mut usize) -> Option<Vec<String>> {
+    let n = get_u32(data, pos)? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(get_str(data, pos)?);
+    }
+    Some(out)
+}
+
+fn encode_work_catalog_bin(
+    cat: &ShinzenWorkCatalog,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    json_len: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(cat.entries.len() * 256 + 64);
+    buf.extend_from_slice(WCT_MAGIC);
+    put_u64(&mut buf, mtime_secs);
+    put_u32(&mut buf, mtime_nanos);
+    put_u64(&mut buf, json_len);
+    put_str(&mut buf, &cat.index_version);
+    put_str(&mut buf, &cat.source);
+    put_str_vec(&mut buf, &cat.warnings);
+    put_u32(&mut buf, cat.entries.len() as u32);
+    for e in &cat.entries {
+        put_str(&mut buf, &e.id);
+        put_str(&mut buf, &e.title);
+        put_str_vec(&mut buf, &e.aliases);
+        put_opt_str(&mut buf, &e.author);
+        put_str(&mut buf, &e.summary);
+        put_str(&mut buf, &e.range.start_volume);
+        put_str(&mut buf, &e.range.start_page);
+        put_str(&mut buf, &e.range.start_id);
+        put_opt_str(&mut buf, &e.range.end_volume);
+        put_opt_str(&mut buf, &e.range.end_page);
+        put_opt_str(&mut buf, &e.range.end_id);
+        put_str(&mut buf, &e.range.citation);
+        put_str(&mut buf, &e.confidence);
+        put_str(&mut buf, &e.source);
+        put_str_vec(&mut buf, &e.evidence);
+        put_str_vec(&mut buf, &e.warnings);
+    }
+    buf
+}
+
+fn decode_work_catalog_bin(
+    data: &[u8],
+    expect_secs: u64,
+    expect_nanos: u32,
+    expect_len: u64,
+) -> Option<ShinzenWorkCatalog> {
+    if data.len() < 28 || &data[0..8] != WCT_MAGIC {
+        return None;
+    }
+    let mut pos = 8;
+    let secs = get_u64(data, &mut pos)?;
+    let nanos = get_u32(data, &mut pos)?;
+    let jlen = get_u64(data, &mut pos)?;
+    if secs != expect_secs || nanos != expect_nanos || jlen != expect_len {
+        return None;
+    }
+    let index_version = get_str(data, &mut pos)?;
+    let source = get_str(data, &mut pos)?;
+    let warnings = get_str_vec(data, &mut pos)?;
+    let count = get_u32(data, &mut pos)? as usize;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = get_str(data, &mut pos)?;
+        let title = get_str(data, &mut pos)?;
+        let aliases = get_str_vec(data, &mut pos)?;
+        let author = get_opt_str(data, &mut pos)?;
+        let summary = get_str(data, &mut pos)?;
+        let range = ShinzenWorkRange {
+            start_volume: get_str(data, &mut pos)?,
+            start_page: get_str(data, &mut pos)?,
+            start_id: get_str(data, &mut pos)?,
+            end_volume: get_opt_str(data, &mut pos)?,
+            end_page: get_opt_str(data, &mut pos)?,
+            end_id: get_opt_str(data, &mut pos)?,
+            citation: get_str(data, &mut pos)?,
+        };
+        let confidence = get_str(data, &mut pos)?;
+        let source = get_str(data, &mut pos)?;
+        let evidence = get_str_vec(data, &mut pos)?;
+        let warnings = get_str_vec(data, &mut pos)?;
+        entries.push(ShinzenWorkEntry {
+            id,
+            title,
+            aliases,
+            author,
+            summary,
+            range,
+            confidence,
+            source,
+            evidence,
+            warnings,
+        });
+    }
+    Some(ShinzenWorkCatalog {
+        index_version,
+        source,
+        entries,
+        warnings,
+    })
+}
+
+/// Fast loader for `*-work-catalog.json` backed by an auto-maintained `*-work-catalog.bin` sidecar.
+pub fn load_work_catalog_fast(
+    json_path: &Path,
+    expected_version: &str,
+) -> Option<ShinzenWorkCatalog> {
+    let (secs, nanos, jlen) = file_mtime_size(json_path)?;
+    let bin_path = json_path.with_extension("bin");
+    if let Ok(file) = File::open(&bin_path) {
+        if let Ok(mmap) = unsafe { Mmap::map(&file) } {
+            if let Some(cat) = decode_work_catalog_bin(&mmap, secs, nanos, jlen) {
+                if cat.index_version == expected_version {
+                    return Some(cat);
+                }
+            }
+        }
+    }
+    let json_bytes = std::fs::read(json_path).ok()?;
+    let cat: ShinzenWorkCatalog = serde_json::from_slice(&json_bytes).ok()?;
+    if cat.index_version != expected_version {
+        return None;
+    }
+    write_bin_atomic(&bin_path, &encode_work_catalog_bin(&cat, secs, nanos, jlen));
+    Some(cat)
+}
+
+/// Write `*-work-catalog.json` and update its `*-work-catalog.bin` sidecar atomically.
+pub fn write_work_catalog_with_bin(json_path: &Path, cat: &ShinzenWorkCatalog) {
+    if let Some(parent) = json_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json_str) = serde_json::to_string_pretty(cat) {
+        let _ = std::fs::write(json_path, json_str);
+        if let Some((secs, nanos, jlen)) = file_mtime_size(json_path) {
+            let bin_path = json_path.with_extension("bin");
+            write_bin_atomic(&bin_path, &encode_work_catalog_bin(cat, secs, nanos, jlen));
+        }
+    }
+}
+
 /// Write `*-index.json` and update its `*-index.bin` sidecar atomically.
 pub fn write_index_entries_with_bin(json_path: &Path, entries: &[IndexEntry]) {
     if let Some(parent) = json_path.parent() {
@@ -835,7 +1014,7 @@ impl PhrasePrefilter {
     }
 }
 
-fn parse_char_class_token(tok: &str) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn parse_char_class_token(tok: &str) -> Option<Vec<Vec<u8>>> {
     let push_char = |out: &mut Vec<Vec<u8>>, ch: char| {
         if ch.is_ascii_alphabetic() {
             let lo = vec![ch.to_ascii_lowercase() as u8];
@@ -926,17 +1105,17 @@ fn test_bits(filter: &[u8], keys: &[u64]) -> bool {
 }
 
 #[inline]
-fn key_unigram(c: char) -> u64 {
+pub(crate) fn key_unigram(c: char) -> u64 {
     0x1000_0000_0000_0000u64 | (c as u32 as u64)
 }
 
 #[inline]
-fn key_bigram(a: char, b: char) -> u64 {
+pub(crate) fn key_bigram(a: char, b: char) -> u64 {
     0x2000_0000_0000_0000u64 | ((a as u32 as u64) << 24) | (b as u32 as u64)
 }
 
 #[inline]
-fn key_ascii_4gram(a: u8, b: u8, c: u8, d: u8) -> u64 {
+pub(crate) fn key_ascii_4gram(a: u8, b: u8, c: u8, d: u8) -> u64 {
     0x5000_0000_0000_0000u64
         | ((a as u64) << 24)
         | ((b as u64) << 16)
@@ -945,20 +1124,20 @@ fn key_ascii_4gram(a: u8, b: u8, c: u8, d: u8) -> u64 {
 }
 
 #[inline]
-fn key_ascii_trigram(a: u8, b: u8, c: u8) -> u64 {
+pub(crate) fn key_ascii_trigram(a: u8, b: u8, c: u8) -> u64 {
     0x3000_0000_0000_0000u64 | ((a as u64) << 16) | ((b as u64) << 8) | (c as u64)
 }
 
 #[inline]
-fn key_ascii_bigram(a: u8, b: u8) -> u64 {
+pub(crate) fn key_ascii_bigram(a: u8, b: u8) -> u64 {
     0x4000_0000_0000_0000u64 | ((a as u64) << 8) | (b as u64)
 }
 
-fn is_xml_lem_skip_tag(tag_name: &str) -> bool {
+pub(crate) fn is_xml_lem_skip_tag(tag_name: &str) -> bool {
     matches!(tag_name, "note" | "rdg" | "sic" | "add" | "metamark")
 }
 
-fn is_xml_sic_skip_tag(tag_name: &str) -> bool {
+pub(crate) fn is_xml_sic_skip_tag(tag_name: &str) -> bool {
     matches!(tag_name, "note" | "lem" | "corr" | "add" | "metamark")
 }
 
@@ -1065,7 +1244,7 @@ fn populate_cjk_bloom(text: &str, filter: &mut [u8]) {
 /// Note: G/J are NOT collapsed into `n` here so that multi-base classes like `[g...n...]`
 /// in `--loose` queries are handled conservatively by splitting the n-gram run.
 #[inline]
-fn fold_latin_base(ch: char) -> Option<u8> {
+pub(crate) fn fold_latin_base(ch: char) -> Option<u8> {
     if ch.is_ascii_alphabetic() {
         let b = ch.to_ascii_lowercase() as u8;
         return Some(if b == b'z' { b's' } else { b });
@@ -1090,7 +1269,7 @@ fn fold_latin_base(ch: char) -> Option<u8> {
 }
 
 #[inline]
-fn is_latin_or_ccc_combining(ch: char) -> bool {
+pub(crate) fn is_latin_or_ccc_combining(ch: char) -> bool {
     matches!(
         ch as u32,
         0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0xfe20..=0xfe2f
@@ -1283,7 +1462,7 @@ fn load_corpus_bloom(name: &str, root: &Path) -> Option<Arc<LoadedBloom>> {
 }
 
 /// Extract split bloom query keys `(unigram_keys, bigram_keys)` for a CJK query.
-fn cjk_query_bloom_keys(query: &str) -> Option<Vec<(Vec<u64>, Vec<u64>)>> {
+pub(crate) fn cjk_query_bloom_keys(query: &str) -> Option<Vec<(Vec<u64>, Vec<u64>)>> {
     let mut branches: Vec<(Vec<u64>, Vec<u64>)> = Vec::new();
     if query.contains(XML_PHRASE_GAP) {
         let inner = if query.starts_with("(?:") && query.ends_with(')') {
@@ -1346,7 +1525,7 @@ fn cjk_query_bloom_keys(query: &str) -> Option<Vec<(Vec<u64>, Vec<u64>)>> {
 }
 
 /// Extract split bloom query keys `(small_keys, quad_keys)` for an Indic / Research query.
-fn indic_query_bloom_keys(query: &str) -> Option<(Vec<u64>, Vec<u64>)> {
+pub(crate) fn indic_query_bloom_keys(query: &str) -> Option<(Vec<u64>, Vec<u64>)> {
     if query.is_empty() {
         return None;
     }
@@ -1443,7 +1622,7 @@ fn indic_query_bloom_keys(query: &str) -> Option<(Vec<u64>, Vec<u64>)> {
     (!small_keys.is_empty() || !quad_keys.is_empty()).then_some((small_keys, quad_keys))
 }
 
-fn recover_indic_pattern_chars(pat: &str) -> Option<String> {
+pub(crate) fn recover_indic_pattern_chars(pat: &str) -> Option<String> {
     let mut out = String::new();
     let bytes = pat.as_bytes();
     let mut i = 0usize;
@@ -1658,7 +1837,7 @@ pub struct XmlPhraseEngine {
 }
 
 #[inline]
-fn is_unicode_punct_gap(ch: char) -> bool {
+pub(crate) fn is_unicode_punct_gap(ch: char) -> bool {
     if ch.is_ascii_punctuation() {
         return true;
     }
@@ -1718,7 +1897,7 @@ fn is_word_byte(b: u8) -> bool {
 /// If `bytes[pos..]` starts with `<(note|rdg|sic|add|metamark)\b[^>]*>[^<]*</\1>`,
 /// returns `Some((after_open_gt, after_close_gt))`.
 #[inline]
-fn try_skip_gap_element(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+pub(crate) fn try_skip_gap_element(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     let gt = pos + 1 + memchr::memchr(b'>', &bytes[pos + 1..])?;
     let tag_slice = &bytes[pos + 1..gt];
     let tag_name: &[u8] = if tag_slice.len() >= 4 && tag_slice[..4].eq_ignore_ascii_case(b"note") {
@@ -1881,6 +2060,15 @@ impl XmlPhraseEngine {
     }
 
     pub fn search_bytes(&self, bytes: &[u8], max_matches: usize) -> Vec<XmlPhraseHit> {
+        self.search_bytes_from(bytes, max_matches, 1)
+    }
+
+    pub fn search_bytes_from(
+        &self,
+        bytes: &[u8],
+        max_matches: usize,
+        base_line_num: usize,
+    ) -> Vec<XmlPhraseHit> {
         if max_matches == 0 || bytes.is_empty() {
             return Vec::new();
         }
@@ -1895,7 +2083,7 @@ impl XmlPhraseEngine {
         let mut hits: Vec<XmlPhraseHit> = Vec::with_capacity(max_matches.min(16));
         let mut cursor = 0usize;
         let mut counted_until = 0usize;
-        let mut current_line = 1usize;
+        let mut current_line = base_line_num.max(1);
         let mut last_line_end_raw: Option<usize> = None;
         let mut failed: Vec<(usize, usize)> = Vec::new();
 

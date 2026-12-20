@@ -1173,20 +1173,14 @@ fn load_or_build_shinzen_work_catalog() -> &'static ShinzenWorkCatalog {
             };
         }
         let out = cache_dir().join("shinzen-work-catalog.json");
-        if let Ok(text) = fs::read_to_string(&out) {
-            if let Ok(catalog) = serde_json::from_str::<ShinzenWorkCatalog>(&text) {
-                if catalog.index_version == SHINZEN_WORK_CATALOG_INDEX_VERSION {
-                    return catalog;
-                }
-            }
+        if let Some(catalog) = buddha_core::fast_search::load_work_catalog_fast(
+            &out,
+            SHINZEN_WORK_CATALOG_INDEX_VERSION,
+        ) {
+            return catalog;
         }
         let catalog = build_shinzen_work_catalog(&shinzen_kunten_tei_root());
-        if let Some(parent) = out.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&catalog) {
-            let _ = fs::write(&out, json);
-        }
+        buddha_core::fast_search::write_work_catalog_with_bin(&out, &catalog);
         catalog
     })
 }
@@ -1239,20 +1233,14 @@ fn load_or_build_shoku_shinzen_work_catalog() -> &'static ShinzenWorkCatalog {
             };
         }
         let out = cache_dir().join("shoku-shinzen-work-catalog.json");
-        if let Ok(text) = fs::read_to_string(&out) {
-            if let Ok(catalog) = serde_json::from_str::<ShinzenWorkCatalog>(&text) {
-                if catalog.index_version == SHINZEN_WORK_CATALOG_INDEX_VERSION {
-                    return catalog;
-                }
-            }
+        if let Some(catalog) = buddha_core::fast_search::load_work_catalog_fast(
+            &out,
+            SHINZEN_WORK_CATALOG_INDEX_VERSION,
+        ) {
+            return catalog;
         }
         let catalog = build_shoku_shinzen_work_catalog(&shoku_shinzen_kunten_tei_root());
-        if let Some(parent) = out.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&catalog) {
-            let _ = fs::write(&out, json);
-        }
+        buddha_core::fast_search::write_work_catalog_with_bin(&out, &catalog);
         catalog
     })
 }
@@ -2234,24 +2222,39 @@ pub fn resolve_crosswalk_candidates(
     sources: &[String],
     prefer_source: Option<&str>,
 ) -> Vec<(f32, serde_json::Value)> {
+    struct NormCrosswalk {
+        aliases: Vec<String>,
+        cbeta_id_norm: Option<String>,
+        tipitaka_id_norm: Option<String>,
+        gretil_id_norm: Option<String>,
+    }
+    static NORM_CW: OnceLock<Vec<NormCrosswalk>> = OnceLock::new();
+    let norm_cw = NORM_CW.get_or_init(|| {
+        RESOLVE_CROSSWALK
+            .iter()
+            .map(|cw| NormCrosswalk {
+                aliases: cw
+                    .aliases
+                    .iter()
+                    .map(|a| normalized(a))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                cbeta_id_norm: cw.cbeta_id.map(normalized),
+                tipitaka_id_norm: cw.tipitaka_id.map(normalized),
+                gretil_id_norm: cw.gretil_id.map(normalized),
+            })
+            .collect()
+    });
     let nq = normalized(q);
     if nq.is_empty() {
         return Vec::new();
     }
     let mut out: Vec<(f32, serde_json::Value)> = Vec::new();
-    for cw in RESOLVE_CROSSWALK.iter() {
-        let mut hit = false;
-        for a in cw.aliases.iter() {
-            let na = normalized(a);
-            if na.is_empty() {
-                continue;
-            }
-            // High-precision: exact match OR containment with a minimum length.
-            if na == nq || (nq.len() >= 6 && (na.contains(&nq) || nq.contains(&na))) {
-                hit = true;
-                break;
-            }
-        }
+    for (cw, ncw) in RESOLVE_CROSSWALK.iter().zip(norm_cw.iter()) {
+        let hit = ncw
+            .aliases
+            .iter()
+            .any(|na| na == &nq || (nq.len() >= 6 && (na.contains(&nq) || nq.contains(na))));
         if !hit {
             continue;
         }
@@ -2263,7 +2266,11 @@ pub fn resolve_crosswalk_candidates(
                 } else {
                     0.0
                 };
-                let boost = if normalized(id) == nq { 0.05 } else { 0.0 };
+                let boost = if ncw.cbeta_id_norm.as_deref() == Some(nq.as_str()) {
+                    0.05
+                } else {
+                    0.0
+                };
                 out.push((
                     1.05 + bias + boost,
                     json!({
@@ -2285,7 +2292,11 @@ pub fn resolve_crosswalk_candidates(
                 } else {
                     0.0
                 };
-                let boost = if normalized(id) == nq { 0.05 } else { 0.0 };
+                let boost = if ncw.tipitaka_id_norm.as_deref() == Some(nq.as_str()) {
+                    0.05
+                } else {
+                    0.0
+                };
                 out.push((
                     1.05 + bias + boost,
                     json!({
@@ -2307,7 +2318,11 @@ pub fn resolve_crosswalk_candidates(
                 } else {
                     0.0
                 };
-                let boost = if normalized(id) == nq { 0.05 } else { 0.0 };
+                let boost = if ncw.gretil_id_norm.as_deref() == Some(nq.as_str()) {
+                    0.05
+                } else {
+                    0.0
+                };
                 out.push((
                     1.05 + bias + boost,
                     json!({

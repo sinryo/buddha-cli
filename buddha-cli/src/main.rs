@@ -224,6 +224,69 @@ enum Commands {
         #[arg(long)]
         loose: bool,
     },
+    /// Run multiple local searches concurrently in a single process over shared memory-mapped indexes.
+    #[command(
+        after_help = "EXAMPLES:\n  buddha batch-search --source cbeta --queries \"応無所住而生其心,色即是空,即身成仏\" --json\n  buddha batch-search \"cittavrttinirodha\" \"pranayama\" --source gretil --loose --text"
+    )]
+    BatchSearch {
+        /// Queries to search (repeatable or comma-separated via --queries q1,q2)
+        #[arg(long = "query", alias = "queries", value_delimiter = ',')]
+        queries: Vec<String>,
+        /// Additional positional queries
+        #[arg(value_name = "QUERY")]
+        positional: Vec<String>,
+        /// Local corpus filter (default: local script-routed)
+        #[arg(long, value_parser=["all","local","cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","research"])]
+        source: Option<String>,
+        /// Ignore Latin diacritics and case (literal Indic queries only)
+        #[arg(long)]
+        loose: bool,
+        /// Maximum files returned per query
+        #[arg(long, default_value_t = 10, aliases = ["limit", "rows"])]
+        max_results: usize,
+        /// Maximum matches per file
+        #[arg(long, default_value_t = 3)]
+        max_matches_per_file: usize,
+        /// Output JSON
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+        json: bool,
+    },
+    /// PHOTON hierarchical outline (L0 overview -> L1 structure & optional query focus -> L2 fetch actions).
+    #[command(
+        after_help = "EXAMPLES:\n  buddha outline T08n0235 --text\n  buddha outline T09n0262 --query \"方便\" --depth 2 --json\n  buddha outline SZW0001 --text"
+    )]
+    Outline {
+        /// Text or work identifier (e.g. T08n0235, DN1, SZW0001, RS:...)
+        #[arg(long)]
+        id: String,
+        /// Optional corpus override
+        #[arg(long)]
+        source: Option<String>,
+        /// Heading depth (1..=4, default 2)
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        /// Optional query phrase to count hit density per section and rank top sections
+        #[arg(long)]
+        query: Option<String>,
+        /// Output JSON
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+        json: bool,
+    },
+    /// Manage the local Unix-socket resident daemon that keeps PHOTON mmap indexes warm.
+    #[command(
+        after_help = "EXAMPLES:\n  buddha daemon start --background\n  buddha daemon status\n  buddha daemon stop"
+    )]
+    Daemon {
+        /// Action: start | stop | status
+        #[arg(value_parser = ["start", "stop", "status"])]
+        action: String,
+        /// Run in background (for `start`)
+        #[arg(long, short = 'd')]
+        background: bool,
+        /// Output JSON
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
+        json: bool,
+    },
     /// Fetch local texts by ID prefix, or up to ten IDs with per-ID locations.
     #[command(
         after_help = "ROUTING: T/X/B… -> cbeta; DN/MN/SN/AN/KN -> tipitaka; SZ/SZW -> shinzen; SKZ/SKZW -> shoku-shinzen; RS: -> research. Use --source for other local corpora.
@@ -1267,6 +1330,9 @@ EXAMPLES:
         /// Minimum score threshold (0.0–1.0)
         #[arg(long, default_value_t = 0.1)]
         min_score: f32,
+        /// Stop early when a direct ID, common scripture name, or crosswalk entry matches with confidence 1.0
+        #[arg(long, default_value_t = false)]
+        fast: bool,
         /// Output JSON (MCP envelope)
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         json: bool,
@@ -1809,6 +1875,12 @@ EXAMPLES:
         #[arg(long, default_value = "all")]
         source: String,
     },
+    /// Build PHOTON hierarchical inverted posting indexes (*-inv.bin) and pre-normalized streams (*-norm.bin)
+    PhotonRebuild {
+        /// Source to build: cbeta | tipitaka | gretil | sarit | muktabodha | shinzen | shoku_shinzen | research | all
+        #[arg(long, default_value = "all")]
+        source: String,
+    },
     /// Extract plain text from an XML file path (reads from stdin XML if --path omitted)
     ExtractText {
         /// XML input path; omit to read standard input.
@@ -1834,8 +1906,8 @@ EXAMPLES:
         /// Maximum matches per file
         #[arg(long, default_value_t = 5)]
         max_matches_per_file: usize,
-        /// File order/selection: canon (Taishō first, by text number) or matches (most hits first)
-        #[arg(long, default_value = "canon", value_parser = ["canon", "matches"])]
+        /// File order/selection: canon (Taishō first, by text number), matches (most hits first), or smart (System One composite score)
+        #[arg(long, default_value = "canon", value_parser = ["canon", "matches", "smart"])]
         sort: String,
         /// Output JSON
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
@@ -2177,8 +2249,9 @@ fn normalize_argv(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> 
                 | "shoku-shinzen-fetch"
                 | "tibetan-fetch"
                 | "sati-fetch"
+                | "outline"
         );
-        let takes_query = sub.ends_with("-search")
+        let takes_query = (sub.ends_with("-search") && sub != "batch-search")
             || sub.ends_with("-pipeline")
             || sub.ends_with("-work-catalog")
             || sub == "resolve"
@@ -2269,6 +2342,229 @@ fn run_cli() -> i32 {
     let global_json =
         should_output_json(cli.json, false) || std::env::args_os().any(|arg| arg == "--json");
 
+    // Transparent resident daemon forwarding: if `buddha daemon` is running on this BUDDHA_DIR,
+    // route read-only local query commands over the Unix socket to reuse warm mmaps (~1ms).
+    let daemon_query: Option<cmd::daemon::DaemonQuery> = match &cli.command {
+        Commands::CbetaSearch {
+            query,
+            max_results,
+            offset,
+            max_matches_per_file,
+            sort,
+            json,
+        } => Some(cmd::daemon::DaemonQuery::CbetaSearch {
+            query: query.clone(),
+            max_results: *max_results,
+            offset: *offset,
+            max_matches_per_file: *max_matches_per_file,
+            sort: sort.clone(),
+            json: should_output_json(global_json, *json),
+        }),
+        Commands::GretilSearch {
+            query,
+            loose,
+            max_results,
+            offset,
+            max_matches_per_file,
+            json,
+        } => Some(cmd::daemon::DaemonQuery::GretilSearch {
+            query: query.clone(),
+            loose: *loose,
+            max_results: *max_results,
+            offset: *offset,
+            max_matches_per_file: *max_matches_per_file,
+            json: should_output_json(global_json, *json),
+        }),
+        Commands::SaritSearch {
+            query,
+            loose,
+            max_results,
+            offset,
+            max_matches_per_file,
+            json,
+        } => Some(cmd::daemon::DaemonQuery::SaritSearch {
+            query: query.clone(),
+            loose: *loose,
+            max_results: *max_results,
+            offset: *offset,
+            max_matches_per_file: *max_matches_per_file,
+            json: should_output_json(global_json, *json),
+        }),
+        Commands::MuktabodhaSearch {
+            query,
+            loose,
+            max_results,
+            offset,
+            max_matches_per_file,
+            json,
+        } => Some(cmd::daemon::DaemonQuery::MuktabodhaSearch {
+            query: query.clone(),
+            loose: *loose,
+            max_results: *max_results,
+            offset: *offset,
+            max_matches_per_file: *max_matches_per_file,
+            json: should_output_json(global_json, *json),
+        }),
+        Commands::ResearchSearch {
+            query,
+            collection,
+            loose,
+            max_results,
+            offset,
+            max_matches_per_file,
+            json,
+        } => Some(cmd::daemon::DaemonQuery::ResearchSearch {
+            query: query.clone(),
+            collection: collection.clone(),
+            loose: *loose,
+            max_results: *max_results,
+            offset: *offset,
+            max_matches_per_file: *max_matches_per_file,
+            json: should_output_json(global_json, *json),
+        }),
+        Commands::TipitakaSearch {
+            query,
+            loose,
+            max_results,
+            offset,
+            max_matches_per_file,
+            json,
+        } => Some(cmd::daemon::DaemonQuery::TipitakaSearch {
+            query: query.clone(),
+            loose: *loose,
+            max_results: *max_results,
+            offset: *offset,
+            max_matches_per_file: *max_matches_per_file,
+            json: should_output_json(global_json, *json),
+        }),
+        Commands::ShinzenSearch {
+            query,
+            max_results,
+            offset,
+            max_matches_per_file,
+            json,
+        } => Some(cmd::daemon::DaemonQuery::ShinzenSearch {
+            query: query.clone(),
+            max_results: *max_results,
+            offset: *offset,
+            max_matches_per_file: *max_matches_per_file,
+            json: should_output_json(global_json, *json),
+        }),
+        Commands::ShokuShinzenSearch {
+            query,
+            max_results,
+            offset,
+            max_matches_per_file,
+            json,
+        } => Some(cmd::daemon::DaemonQuery::ShokuShinzenSearch {
+            query: query.clone(),
+            max_results: *max_results,
+            offset: *offset,
+            max_matches_per_file: *max_matches_per_file,
+            json: should_output_json(global_json, *json),
+        }),
+        Commands::Search {
+            query,
+            source,
+            max_results,
+            offset,
+            loose,
+            max_matches_per_file,
+        } => Some(cmd::daemon::DaemonQuery::Search {
+            query: query.clone(),
+            source: source.clone(),
+            max_results: *max_results,
+            offset: *offset,
+            loose: *loose,
+            max_matches_per_file: *max_matches_per_file,
+            json: should_output_json(global_json, false),
+        }),
+        Commands::BatchSearch {
+            queries,
+            positional,
+            source,
+            loose,
+            max_results,
+            max_matches_per_file,
+            json,
+        } => {
+            let mut all_q = queries.clone();
+            all_q.extend(positional.iter().cloned());
+            all_q.retain(|q| !q.trim().is_empty());
+            (!all_q.is_empty()).then_some(cmd::daemon::DaemonQuery::BatchSearch {
+                queries: all_q,
+                source: source.clone(),
+                loose: *loose,
+                max_results: *max_results,
+                max_matches_per_file: *max_matches_per_file,
+                json: should_output_json(global_json, *json),
+            })
+        }
+        Commands::Outline {
+            id,
+            source,
+            depth,
+            query,
+            json,
+        } => Some(cmd::daemon::DaemonQuery::Outline {
+            id: id.clone(),
+            source: source.clone(),
+            depth: *depth,
+            query: query.clone(),
+            json: should_output_json(global_json, *json),
+        }),
+        Commands::Fetch {
+            ids,
+            source,
+            max_chars,
+            lb,
+            line_number,
+            context_before,
+            context_after,
+            start_char,
+        } => Some(cmd::daemon::DaemonQuery::Fetch {
+            ids: ids.clone(),
+            source: source.clone(),
+            max_chars: *max_chars,
+            lb: lb.clone(),
+            line_number: *line_number,
+            context_before: *context_before,
+            context_after: *context_after,
+            start_char: *start_char,
+            json: should_output_json(global_json, false),
+        }),
+        Commands::Verify {
+            id,
+            quote,
+            lb,
+            line_number,
+            source,
+            include_notes,
+        } => Some(cmd::daemon::DaemonQuery::Verify {
+            id: id.clone(),
+            quote: quote.clone(),
+            lb: lb.clone(),
+            line_number: *line_number,
+            source: source.clone(),
+            include_notes: *include_notes,
+            json: should_output_json(global_json, false),
+        }),
+        _ => None,
+    };
+    if let Some(dq) = daemon_query {
+        if let Some((exit_code, stdout, stderr)) = cmd::daemon::try_forward(dq) {
+            if !stdout.is_empty() {
+                let _ = io::stdout().write_all(stdout.as_bytes());
+                let _ = io::stdout().flush();
+            }
+            if !stderr.is_empty() {
+                let _ = io::stderr().write_all(stderr.as_bytes());
+                let _ = io::stderr().flush();
+            }
+            return exit_code;
+        }
+    }
+
     let local_corpus = match &cli.command {
         Commands::CbetaTitleSearch { .. }
         | Commands::CbetaFetch { .. }
@@ -2336,6 +2632,71 @@ fn run_cli() -> i32 {
                     ),
                     should_output_json(global_json, false),
                 )?;
+            }
+            Commands::BatchSearch {
+                queries,
+                positional,
+                source,
+                loose,
+                max_results,
+                max_matches_per_file,
+                json,
+            } => {
+                let mut all_q = queries;
+                all_q.extend(positional);
+                all_q.retain(|q| !q.trim().is_empty());
+                if all_q.is_empty() {
+                    anyhow::bail!(
+                        "invalid argument: provide at least one query via --queries or positional arguments"
+                    );
+                }
+                cmd::common::print_operation(
+                    buddha_core::operations::batch_search(
+                        &all_q,
+                        source.as_deref(),
+                        max_results,
+                        max_matches_per_file,
+                        loose,
+                    ),
+                    should_output_json(global_json, json),
+                )?;
+            }
+            Commands::Outline {
+                id,
+                source,
+                depth,
+                query,
+                json,
+            } => {
+                let value = buddha_core::operations::outline_local(
+                    &id,
+                    source.as_deref(),
+                    depth,
+                    query.as_deref(),
+                )
+                .map_err(anyhow::Error::msg)?;
+                cmd::common::print_operation(value, should_output_json(global_json, json))?;
+            }
+            Commands::Daemon {
+                action,
+                background,
+                json,
+            } => {
+                let use_json = should_output_json(global_json, json);
+                match action.as_str() {
+                    "start" => {
+                        if background {
+                            cmd::daemon::start_background(use_json)?;
+                        } else {
+                            cmd::daemon::run_foreground(use_json)?;
+                        }
+                    }
+                    "stop" => cmd::daemon::stop(use_json)?,
+                    "status" => cmd::daemon::status(use_json)?,
+                    _ => anyhow::bail!(
+                        "invalid argument: daemon action must be start, stop, or status"
+                    ),
+                }
             }
             Commands::Fetch {
                 ids,
@@ -3540,6 +3901,7 @@ fn run_cli() -> i32 {
                     vec![src.as_str()]
                 };
                 let mut bloom_built = serde_json::Map::new();
+                let mut photon_built = serde_json::Map::new();
                 for target in bloom_targets {
                     if let Some((path, files)) = buddha_core::build_corpus_bloom_for_source(target)
                     {
@@ -3551,8 +3913,27 @@ fn run_cli() -> i32 {
                         );
                         bloom_built.insert(target.to_string(), serde_json::json!(files));
                     }
+                    if let Some((inv_path, norm_path, files)) =
+                        buddha_core::build_photon_index_for_source(target)
+                    {
+                        progress!(
+                            "[rebuild] Built {} PHOTON index ({} files) -> {}{}",
+                            target,
+                            files,
+                            inv_path.display(),
+                            norm_path
+                                .as_ref()
+                                .map(|p| format!(" + {}", p.display()))
+                                .unwrap_or_default()
+                        );
+                        photon_built.insert(target.to_string(), serde_json::json!(files));
+                    }
                 }
                 summary.insert("bloom".to_string(), serde_json::Value::Object(bloom_built));
+                summary.insert(
+                    "photon".to_string(),
+                    serde_json::Value::Object(photon_built),
+                );
                 summary.insert("rebuilt".to_string(), serde_json::json!(rebuilt));
                 println!("{}", serde_json::to_string(&summary)?);
             }
@@ -3582,6 +3963,49 @@ fn run_cli() -> i32 {
                                 serde_json::json!({
                                     "files": files,
                                     "out": path.to_string_lossy()
+                                }),
+                            );
+                        }
+                        None => {
+                            summary.insert(
+                                target.to_string(),
+                                serde_json::json!("skipped:not-installed"),
+                            );
+                        }
+                    }
+                }
+                println!("{}", serde_json::to_string(&summary)?);
+            }
+            Commands::PhotonRebuild { source } => {
+                let src = source.to_lowercase();
+                let targets: Vec<&str> = if src == "all" {
+                    vec![
+                        "cbeta",
+                        "tipitaka",
+                        "gretil",
+                        "sarit",
+                        "muktabodha",
+                        "shinzen",
+                        "shoku_shinzen",
+                        "research",
+                    ]
+                } else {
+                    vec![src.as_str()]
+                };
+                let mut summary = serde_json::Map::new();
+                for target in targets {
+                    progress!(
+                        "[photon] Building {} inverted + normalized index...",
+                        target
+                    );
+                    match buddha_core::build_photon_index_for_source(target) {
+                        Some((inv_path, norm_path, files)) => {
+                            summary.insert(
+                                target.to_string(),
+                                serde_json::json!({
+                                    "files": files,
+                                    "inv": inv_path.to_string_lossy(),
+                                    "norm": norm_path.map(|p| p.to_string_lossy().to_string())
                                 }),
                             );
                         }
@@ -3732,6 +4156,7 @@ fn run_cli() -> i32 {
                 limit,
                 prefer_source,
                 min_score,
+                fast,
                 json,
             } => {
                 let json = should_output_json(global_json, json);
@@ -3742,6 +4167,7 @@ fn run_cli() -> i32 {
                     limit,
                     prefer_source.as_deref(),
                     min_score,
+                    fast,
                     json,
                 )?;
             }
@@ -5119,6 +5545,49 @@ mod contract_alias_tests {
                 assert_eq!(
                     classify_error(&anyhow::anyhow!("data not found")).0,
                     "DATA_UNAVAILABLE"
+                );
+                // Phase 3 & 4 CLI contracts: batch-search, outline, daemon, --sort smart, resolve --fast
+                assert!(Cli::try_parse_from([
+                    "buddha",
+                    "cbeta-search",
+                    "--query",
+                    "般若",
+                    "--sort",
+                    "smart"
+                ])
+                .is_ok());
+                assert!(
+                    Cli::try_parse_from(["buddha", "resolve", "--query", "法華経", "--fast"])
+                        .is_ok()
+                );
+                assert!(Cli::try_parse_from([
+                    "buddha",
+                    "batch-search",
+                    "--source",
+                    "cbeta",
+                    "--queries",
+                    "応無所住,色即是空"
+                ])
+                .is_ok());
+                assert!(Cli::try_parse_from(["buddha", "daemon", "start", "--background"]).is_ok());
+                assert_eq!(
+                    normalize_argv(
+                        ["buddha", "outline", "T08n0235", "--query", "応無所住"]
+                            .into_iter()
+                            .map(Into::into)
+                            .collect()
+                    )
+                    .into_iter()
+                    .map(|a| a.to_string_lossy().to_string())
+                    .collect::<Vec<_>>(),
+                    [
+                        "buddha",
+                        "outline",
+                        "--id",
+                        "T08n0235",
+                        "--query",
+                        "応無所住"
+                    ]
                 );
             })
             .unwrap()

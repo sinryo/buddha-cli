@@ -283,6 +283,7 @@ pub(crate) fn resolve(
     limit_total: usize,
     prefer_source: Option<&str>,
     min_score: f32,
+    fast: bool,
     json_out: bool,
 ) -> anyhow::Result<()> {
     let q = query.trim();
@@ -551,8 +552,19 @@ pub(crate) fn resolve(
         }
     }
 
+    // Confidence-gated early exit (`--fast`): skip full 8-corpus title scan when a curated
+    // common-name or crosswalk match already resolved with confidence 1.0.
+    let early_exit = fast
+        && cands_scored.iter().any(|(s, v)| {
+            *s >= 1.05
+                && matches!(
+                    v.get("resolvedBy").and_then(|x| x.as_str()),
+                    Some("direct-id" | "common-name" | "crosswalk")
+                )
+        });
+
     // Title index resolution (parallelize across corpora)
-    if !direct_id_mode {
+    if !direct_id_mode && !early_exit {
         let do_cbeta = sources.iter().any(|s| s == "cbeta");
         let do_tipitaka = sources.iter().any(|s| s == "tipitaka");
         let do_gretil = sources.iter().any(|s| s == "gretil");

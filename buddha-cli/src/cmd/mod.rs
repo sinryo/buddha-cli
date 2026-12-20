@@ -1,5 +1,6 @@
 pub mod cbeta;
 pub(crate) mod common;
+pub mod daemon;
 pub mod gretil;
 pub mod jozen;
 pub mod muktabodha;

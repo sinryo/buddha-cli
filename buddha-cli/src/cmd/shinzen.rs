@@ -38,13 +38,7 @@ pub(crate) fn default_shinzen_work_catalog_path() -> PathBuf {
 }
 
 fn read_shinzen_work_catalog(path: &Path) -> Option<ShinzenWorkCatalog> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let catalog: ShinzenWorkCatalog = serde_json::from_str(&text).ok()?;
-    if catalog.index_version == SHINZEN_WORK_CATALOG_INDEX_VERSION {
-        Some(catalog)
-    } else {
-        None
-    }
+    buddha_core::fast_search::load_work_catalog_fast(path, SHINZEN_WORK_CATALOG_INDEX_VERSION)
 }
 
 pub(crate) fn load_or_build_shinzen_work_catalog_cli() -> ShinzenWorkCatalog {
@@ -53,12 +47,7 @@ pub(crate) fn load_or_build_shinzen_work_catalog_cli() -> ShinzenWorkCatalog {
         return catalog;
     }
     let catalog = build_shinzen_work_catalog(&shinzen_kunten_tei_root());
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&catalog) {
-        let _ = std::fs::write(&path, json);
-    }
+    buddha_core::fast_search::write_work_catalog_with_bin(&path, &catalog);
     catalog
 }
 
@@ -75,7 +64,7 @@ pub fn shinzen_work_catalog_index(
     if let Some(parent) = outp.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&outp, serde_json::to_string_pretty(&catalog)?)?;
+    buddha_core::fast_search::write_work_catalog_with_bin(&outp, &catalog);
     println!(
         "Wrote {} SHINZEN work catalog entries to {}",
         catalog.entries.len(),
@@ -144,6 +133,28 @@ pub fn shinzen_title_search(query: &str, limit: usize, json: bool) -> anyhow::Re
     if !shinzen_library_available() {
         return print_shinzen_missing(json);
     }
+    let json_path = cache_dir().join("shinzen-index.json");
+    if let Some(bin_hits) = buddha_core::fast_search::search_index_bin_best_match(
+        &json_path,
+        query,
+        limit,
+        false,
+        buddha_core::fast_search::IndexValidator::Shinzen,
+    ) {
+        let hits: Vec<crate::ScoredHit<'_>> = bin_hits
+            .iter()
+            .map(|(score, entry)| crate::ScoredHit {
+                entry,
+                score: *score,
+            })
+            .collect();
+        return super::common::print_title_search(
+            &hits,
+            json,
+            super::common::TitleIdSource::EntryId,
+            true,
+        );
+    }
     let idx = load_or_build_shinzen_index_cli();
     let hits = super::super::best_match(&idx, query, limit);
     super::common::print_title_search(&hits, json, super::common::TitleIdSource::EntryId, true)
@@ -167,11 +178,13 @@ pub fn shinzen_search(
     );
     // Search every page, then cut, so the text view can say how many matched.
     let (mut results, total) = buddha_core::paginate_grep_results(results, offset, max_results);
-    buddha_core::apply_shinzen_work_titles(
-        &mut results,
-        &load_or_build_shinzen_work_catalog_cli(),
-        false,
-    );
+    if !results.is_empty() {
+        buddha_core::apply_shinzen_work_titles(
+            &mut results,
+            &load_or_build_shinzen_work_catalog_cli(),
+            false,
+        );
+    }
     super::common::corpus_grep_summary(
         "shinzen-fetch",
         Some(total),

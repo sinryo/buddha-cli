@@ -152,13 +152,599 @@ pub fn search_all(
     json!({"query":query,"corpora":corpora,"skipped":skipped,"nextActions":[action("search",json!({"source":"sat","query":query})),action("search",json!({"source":"jozen","query":query})),action("tibetan_search",json!({"query":query}))],"note":"Online corpora are searched separately (SAT / Jozen / Tibetan):"})
 }
 
+/// Run multiple local searches concurrently in a single process over shared memory-mapped indexes.
+pub fn batch_search(
+    queries: &[String],
+    source: Option<&str>,
+    max_results: usize,
+    max_matches_per_file: usize,
+    loose: bool,
+) -> Value {
+    let single_source = source.and_then(|s| {
+        let norm = s.trim().to_ascii_lowercase().replace('-', "_");
+        if norm.is_empty() || norm == "all" || norm == "local" {
+            None
+        } else {
+            Some(norm)
+        }
+    });
+    let explicit_all = source.is_some_and(|s| s.eq_ignore_ascii_case("all"));
+
+    let items: Vec<Value> = queries
+        .par_iter()
+        .map(|query| {
+            if let Some(ref src) = single_source {
+                let Some(path) = root(src) else {
+                    return json!({"query":query,"source":src,"status":"error","error":format!("Unknown local source: {src}")});
+                };
+                if !path.is_dir() {
+                    return json!({"query":query,"source":src,"status":"skipped","reason":"Local corpus is not installed","totalFilesMatched":0,"results":[]});
+                }
+                let cjk = matches!(src.as_str(), "cbeta" | "shinzen" | "shoku_shinzen");
+                let pattern = if cjk {
+                    phrase_regex_literal(query, XML_PHRASE_GAP).unwrap_or_else(|| query.clone())
+                } else {
+                    indic_query_pattern(query, loose)
+                };
+                let (mut page_hits, total) = match src.as_str() {
+                    "cbeta" => cbeta_grep_ordered_page(
+                        &path,
+                        &pattern,
+                        0,
+                        max_results,
+                        max_matches_per_file,
+                        GrepOrder::Canon,
+                    ),
+                    _ => {
+                        let hits = match src.as_str() {
+                            "tipitaka" => {
+                                tipitaka_grep(&path, &pattern, usize::MAX, max_matches_per_file)
+                            }
+                            "gretil" => {
+                                gretil_grep(&path, &pattern, usize::MAX, max_matches_per_file)
+                            }
+                            "sarit" => {
+                                sarit_grep(&path, &pattern, usize::MAX, max_matches_per_file)
+                            }
+                            "muktabodha" => {
+                                muktabodha_grep(&path, &pattern, usize::MAX, max_matches_per_file)
+                            }
+                            "shinzen" => {
+                                shinzen_grep(&path, query, usize::MAX, max_matches_per_file)
+                            }
+                            "shoku_shinzen" => {
+                                shoku_shinzen_grep(&path, query, usize::MAX, max_matches_per_file)
+                            }
+                            "research" => research_grep(
+                                &path,
+                                &pattern,
+                                None,
+                                usize::MAX,
+                                max_matches_per_file,
+                            ),
+                            _ => Vec::new(),
+                        };
+                        let total = hits.len();
+                        let page = hits.into_iter().take(max_results).collect();
+                        (page, total)
+                    }
+                };
+                if !page_hits.is_empty() && matches!(src.as_str(), "shinzen" | "shoku_shinzen") {
+                    if let Some(cat) = catalog(src) {
+                        apply_shinzen_work_titles(&mut page_hits, &cat, src == "shoku_shinzen");
+                    }
+                }
+                let results: Vec<Value> = page_hits
+                    .iter()
+                    .map(|hit| {
+                        let mut v = serde_json::to_value(hit).unwrap();
+                        let mut args = json!({"source":src,"id":hit.file_id,"contextBefore":2,"contextAfter":5});
+                        if let Some(m) = hit
+                            .matches
+                            .iter()
+                            .find(|m| m.section.as_deref() != Some("apparatus"))
+                        {
+                            if let Some(lb) = &m.lb {
+                                args["lb"] = json!(lb);
+                            } else if let Some(n) = m.line_number {
+                                args["lineNumber"] = json!(n);
+                            }
+                        }
+                        v["nextAction"] = action("fetch", args);
+                        v
+                    })
+                    .collect();
+                json!({"query":query,"source":src,"status":"ok","totalFilesMatched":total,"results":results})
+            } else {
+                search_all(query, explicit_all, max_results, 0, loose, max_matches_per_file)
+            }
+        })
+        .collect();
+
+    json!({
+        "batchCount": queries.len(),
+        "source": single_source.as_deref().unwrap_or(if explicit_all { "all" } else { "local" }),
+        "batchResults": items
+    })
+}
+
+#[derive(Debug, Clone)]
+struct OutlineSectionRaw {
+    kind: String,
+    level: usize,
+    title: String,
+    byte_off: usize,
+    line_number: usize,
+    lb: Option<String>,
+}
+
+fn count_focus_hits(slice: &str, focus: &str, is_cjk: bool) -> usize {
+    if focus.trim().is_empty() || slice.is_empty() {
+        return 0;
+    }
+    if is_cjk {
+        if let Some(pat) = phrase_regex_literal(focus, XML_PHRASE_GAP) {
+            if let Some(eng) = crate::fast_search::XmlPhraseEngine::from_xml_phrase_pattern(&pat) {
+                return eng.search_bytes(slice.as_bytes(), 1000).len();
+            }
+        }
+    }
+    let pat = indic_query_pattern(focus, true);
+    if let Ok(re) = regex::Regex::new(&pat) {
+        return re.find_iter(slice).count();
+    }
+    let needle = focus.to_lowercase();
+    slice.to_lowercase().matches(&needle).count()
+}
+
+fn extract_cbeta_outline_sections(xml: &str, max_depth: usize) -> Vec<OutlineSectionRaw> {
+    // Stop before `<back>` critical-apparatus notes so the sutra outline stays clean.
+    let body_end = xml.find("<back").unwrap_or(xml.len());
+    let scan_xml = &xml[..body_end];
+
+    static TAG_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = TAG_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?s)<lb\b[^>]*\bn\s*=\s*["']([^"']+)["'][^>]*/>|<cb:juan\b([^>]*)>|<cb:mulu\b([^>]*)>(.*?)</cb:mulu>|<head\b[^>]*>(.*?)</head>"#,
+        )
+        .unwrap()
+    });
+    static LEVEL_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let level_re =
+        LEVEL_RE.get_or_init(|| regex::Regex::new(r#"\blevel\s*=\s*["'](\d+)["']"#).unwrap());
+    static TYPE_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let type_re =
+        TYPE_RE.get_or_init(|| regex::Regex::new(r#"\btype\s*=\s*["']([^"']+)["']"#).unwrap());
+    static FUN_OPEN_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let fun_open_re =
+        FUN_OPEN_RE.get_or_init(|| regex::Regex::new(r#"\bfun\s*=\s*["']open["']"#).unwrap());
+    static N_ATTR_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let n_attr_re =
+        N_ATTR_RE.get_or_init(|| regex::Regex::new(r#"\bn\s*=\s*["']([^"']+)["']"#).unwrap());
+
+    let mut sections: Vec<OutlineSectionRaw> = Vec::new();
+    let mut current_lb: Option<String> = None;
+    let mut counted_until = 0usize;
+    let mut cur_line = 1usize;
+
+    let advance_line = |pos: usize, counted: &mut usize, line: &mut usize| {
+        if pos > *counted {
+            *line += memchr::memchr_iter(b'\n', &scan_xml.as_bytes()[*counted..pos]).count();
+            *counted = pos;
+        }
+        *line
+    };
+
+    for cap in re.captures_iter(scan_xml) {
+        let m0 = cap.get(0).unwrap();
+        let pos = m0.start();
+        if let Some(lb) = cap.get(1) {
+            current_lb = Some(lb.as_str().to_string());
+            continue;
+        }
+        if let Some(juan_attrs) = cap.get(2) {
+            if !fun_open_re.is_match(juan_attrs.as_str()) {
+                continue;
+            }
+            let juan_n = n_attr_re
+                .captures(juan_attrs.as_str())
+                .and_then(|c| c.get(1).map(|m| m.as_str()))
+                .unwrap_or("1");
+            let ln = advance_line(pos, &mut counted_until, &mut cur_line);
+            sections.push(OutlineSectionRaw {
+                kind: "juan".to_string(),
+                level: 1,
+                title: format!("卷{}", juan_n.trim_start_matches('0')),
+                byte_off: pos,
+                line_number: ln,
+                lb: current_lb.clone(),
+            });
+            continue;
+        }
+        if let (Some(attrs), Some(inner)) = (cap.get(3), cap.get(4)) {
+            let level = level_re
+                .captures(attrs.as_str())
+                .and_then(|c| c.get(1)?.as_str().parse::<usize>().ok())
+                .unwrap_or(1);
+            if level > max_depth {
+                continue;
+            }
+            let title = strip_xml_tags(inner.as_str()).trim().to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let kind = type_re
+                .captures(attrs.as_str())
+                .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+                .unwrap_or_else(|| "mulu".to_string());
+            let ln = advance_line(pos, &mut counted_until, &mut cur_line);
+            sections.push(OutlineSectionRaw {
+                kind,
+                level,
+                title,
+                byte_off: pos,
+                line_number: ln,
+                lb: current_lb.clone(),
+            });
+            continue;
+        }
+        if let Some(inner) = cap.get(5) {
+            if max_depth < 2 && !sections.is_empty() {
+                continue;
+            }
+            let title = strip_xml_tags(inner.as_str()).trim().to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let ln = advance_line(pos, &mut counted_until, &mut cur_line);
+            // Skip duplicate <head> immediately following an identical <cb:mulu>
+            if sections
+                .last()
+                .is_some_and(|prev| prev.title == title && ln.saturating_sub(prev.line_number) <= 2)
+            {
+                continue;
+            }
+            sections.push(OutlineSectionRaw {
+                kind: "head".to_string(),
+                level: 2.min(max_depth),
+                title,
+                byte_off: pos,
+                line_number: ln,
+                lb: current_lb.clone(),
+            });
+        }
+    }
+    // Ensure body text before the first heading (or texts with no headings) is always represented.
+    if let Some(body_off) = scan_xml.find("<body") {
+        let needs_body = sections.is_empty() || sections[0].byte_off > body_off.saturating_add(512);
+        if needs_body {
+            let body_ln = memchr::memchr_iter(b'\n', &scan_xml.as_bytes()[..body_off]).count() + 1;
+            let first_lb = lb_markers(&scan_xml[body_off..])
+                .into_iter()
+                .next()
+                .map(|(_, lb)| lb);
+            sections.insert(
+                0,
+                OutlineSectionRaw {
+                    kind: "body".to_string(),
+                    level: 1,
+                    title: "本文".to_string(),
+                    byte_off: body_off,
+                    line_number: body_ln,
+                    lb: first_lb,
+                },
+            );
+        }
+    }
+    sections
+}
+
+fn extract_tei_outline_sections(xml: &str, max_depth: usize) -> Vec<OutlineSectionRaw> {
+    static HEAD_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = HEAD_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?s)<div\b[^>]*\btype\s*=\s*["']([^"']+)["'][^>]*\bn\s*=\s*["']([^"']+)["'][^>]*>|<head\b[^>]*>(.*?)</head>"#,
+        )
+        .unwrap()
+    });
+    let mut sections: Vec<OutlineSectionRaw> = Vec::new();
+    let mut counted_until = 0usize;
+    let mut cur_line = 1usize;
+
+    for cap in re.captures_iter(xml) {
+        let pos = cap.get(0).unwrap().start();
+        if pos > counted_until {
+            cur_line += memchr::memchr_iter(b'\n', &xml.as_bytes()[counted_until..pos]).count();
+            counted_until = pos;
+        }
+        if let (Some(dtype), Some(dn)) = (cap.get(1), cap.get(2)) {
+            sections.push(OutlineSectionRaw {
+                kind: dtype.as_str().to_string(),
+                level: 1,
+                title: format!("{} {}", dtype.as_str(), dn.as_str()),
+                byte_off: pos,
+                line_number: cur_line,
+                lb: None,
+            });
+        } else if let Some(inner) = cap.get(3) {
+            if max_depth < 2 && !sections.is_empty() {
+                continue;
+            }
+            let title = inner
+                .as_str()
+                .split('<')
+                .map(|part| part.split_once('>').map(|(_, r)| r).unwrap_or(part))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            if title.is_empty() {
+                continue;
+            }
+            sections.push(OutlineSectionRaw {
+                kind: "head".to_string(),
+                level: 2.min(max_depth),
+                title: truncate_chars(&title, 120),
+                byte_off: pos,
+                line_number: cur_line,
+                lb: None,
+            });
+        }
+    }
+    sections
+}
+
+fn extract_plain_outline_sections(text: &str, max_depth: usize) -> Vec<OutlineSectionRaw> {
+    let mut sections = Vec::new();
+    let mut byte_off = 0usize;
+    for (idx, line) in text.split_inclusive('\n').enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            let level = trimmed.chars().take_while(|&c| c == '#').count();
+            if level >= 1 && level <= max_depth {
+                let title = trimmed[level..].trim();
+                if !title.is_empty() {
+                    sections.push(OutlineSectionRaw {
+                        kind: format!("h{level}"),
+                        level,
+                        title: truncate_chars(title, 120),
+                        byte_off,
+                        line_number: idx + 1,
+                        lb: None,
+                    });
+                }
+            }
+        }
+        byte_off += line.len();
+    }
+    if sections.is_empty() {
+        // Chunk plain text every 200 lines as coarse structural anchors
+        let mut off = 0usize;
+        for (idx, line) in text.split_inclusive('\n').enumerate() {
+            if idx % 200 == 0 {
+                let preview = truncate_chars(line.trim(), 80);
+                sections.push(OutlineSectionRaw {
+                    kind: "chunk".to_string(),
+                    level: 1,
+                    title: if preview.is_empty() {
+                        format!("Lines {}", idx + 1)
+                    } else {
+                        preview
+                    },
+                    byte_off: off,
+                    line_number: idx + 1,
+                    lb: None,
+                });
+            }
+            off += line.len();
+        }
+    }
+    sections
+}
+
+/// PHOTON hierarchical reader (L0 overview -> L1 structural outline with optional query focus -> L2 fetch actions).
+pub fn outline_local(
+    id: &str,
+    source: Option<&str>,
+    depth: usize,
+    query_focus: Option<&str>,
+) -> Result<Value, String> {
+    let depth = depth.clamp(1, 4);
+    let resolved_source = source_for_id(id, source)?;
+    if !LOCAL_SOURCES.contains(&resolved_source.as_str()) {
+        return Err("Only local corpora are supported for outline".into());
+    }
+
+    // SHINZEN / SHOKU_SHINZEN work IDs (SZW... / SKZW...) map to multi-page ranges in the catalog.
+    if matches!(resolved_source.as_str(), "shinzen" | "shoku_shinzen") {
+        if let Some(cat) = catalog(&resolved_source) {
+            if let Some(work) = find_shinzen_work_by_id(&cat, id) {
+                let start_p: usize = work.range.start_page.parse().unwrap_or(1);
+                let end_p: usize = work
+                    .range
+                    .end_page
+                    .as_deref()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(start_p);
+                let same_vol = work
+                    .range
+                    .end_volume
+                    .as_deref()
+                    .is_none_or(|ev| ev == work.range.start_volume);
+                let page_count = if same_vol && end_p >= start_p {
+                    end_p - start_p + 1
+                } else {
+                    1
+                };
+                let step = (page_count / 12).max(1);
+                let mut sections = Vec::new();
+                if same_vol {
+                    let mut p = start_p;
+                    let mut idx = 0usize;
+                    while p <= end_p {
+                        let pid = if resolved_source == "shoku_shinzen" {
+                            shoku_shinzen_id(&work.range.start_volume, &format!("{p:03}"))
+                        } else {
+                            shinzen_id(&work.range.start_volume, &format!("{p:03}"))
+                        };
+                        sections.push(json!({
+                            "index": idx,
+                            "kind": "page",
+                            "level": 1,
+                            "title": format!("第{}巻 p.{:03}", work.range.start_volume, p),
+                            "pageId": pid,
+                            "nextAction": action("fetch", json!({"source":resolved_source,"id":pid,"contextBefore":2,"contextAfter":10})),
+                        }));
+                        idx += 1;
+                        if p == end_p {
+                            break;
+                        }
+                        p = (p + step).min(end_p);
+                    }
+                }
+                return Ok(json!({
+                    "id": work.id,
+                    "matchedId": work.id,
+                    "source": resolved_source,
+                    "title": work.title,
+                    "author": work.author,
+                    "citation": work.range.citation,
+                    "pageCount": page_count,
+                    "depth": depth,
+                    "sectionCount": sections.len(),
+                    "sections": sections,
+                }));
+            }
+        }
+    }
+
+    let doc = document(id, Some(&resolved_source))?;
+    let total_lines = doc.xml.lines().count();
+    let total_chars = doc.text.chars().count();
+    let title = if doc.source == "cbeta" {
+        cbeta_title_from_header(&doc.path).unwrap_or_else(|| doc.id.clone())
+    } else {
+        doc.citation.clone()
+    };
+
+    let raw_sections = match doc.source.as_str() {
+        "cbeta" => extract_cbeta_outline_sections(&doc.xml, depth),
+        "shinzen" | "shoku_shinzen" => {
+            let lines = extract_shinzen_lines(&doc.xml);
+            lines
+                .into_iter()
+                .step_by(5)
+                .map(|l| OutlineSectionRaw {
+                    kind: "line".to_string(),
+                    level: 1,
+                    title: truncate_chars(&l.text, 80),
+                    byte_off: 0,
+                    line_number: l.number,
+                    lb: None,
+                })
+                .collect()
+        }
+        _ if is_plain_text_path(&doc.path) => extract_plain_outline_sections(&doc.xml, depth),
+        _ => extract_tei_outline_sections(&doc.xml, depth),
+    };
+
+    let next_bound_end = if doc.source == "cbeta" {
+        doc.xml.find("<back").unwrap_or(doc.xml.len())
+    } else {
+        doc.xml.len()
+    };
+    let is_cjk = matches!(doc.source.as_str(), "cbeta" | "shinzen" | "shoku_shinzen");
+    let mut total_query_hits = 0usize;
+    let mut sections_json: Vec<Value> = Vec::with_capacity(raw_sections.len());
+    for (idx, sec) in raw_sections.iter().enumerate() {
+        let next_byte = raw_sections
+            .get(idx + 1)
+            .map(|n| n.byte_off)
+            .unwrap_or(next_bound_end);
+        let span_bytes = next_byte.saturating_sub(sec.byte_off);
+        let mut fetch_args = json!({
+            "source": doc.source,
+            "id": doc.id,
+            "contextBefore": 2,
+            "contextAfter": 10
+        });
+        if let Some(ref lb) = sec.lb {
+            fetch_args["lb"] = json!(lb);
+        } else {
+            fetch_args["lineNumber"] = json!(sec.line_number);
+        }
+        let mut entry = json!({
+            "index": idx,
+            "kind": sec.kind,
+            "level": sec.level,
+            "title": sec.title,
+            "lineNumber": sec.line_number,
+            "approxBytes": span_bytes,
+            "nextAction": action("fetch", fetch_args),
+        });
+        if let Some(ref lb) = sec.lb {
+            entry["lb"] = json!(lb);
+        }
+        if let Some(focus) = query_focus.filter(|q| !q.trim().is_empty()) {
+            let slice = if sec.byte_off < next_byte && next_byte <= doc.xml.len() {
+                &doc.xml[sec.byte_off..next_byte]
+            } else {
+                ""
+            };
+            let hits = count_focus_hits(slice, focus, is_cjk);
+            total_query_hits += hits;
+            entry["queryHits"] = json!(hits);
+        }
+        sections_json.push(entry);
+    }
+
+    let mut out = json!({
+        "id": id,
+        "matchedId": doc.id,
+        "source": doc.source,
+        "sourcePath": doc.path,
+        "title": title,
+        "citation": doc.citation,
+        "totalChars": total_chars,
+        "totalLines": total_lines,
+        "depth": depth,
+        "sectionCount": sections_json.len(),
+        "sections": sections_json,
+    });
+    if let Some(focus) = query_focus.filter(|q| !q.trim().is_empty()) {
+        let mut top: Vec<Value> = out["sections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["queryHits"].as_u64().unwrap_or(0) > 0)
+            .cloned()
+            .collect();
+        top.sort_by(|a, b| {
+            b["queryHits"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["queryHits"].as_u64().unwrap_or(0))
+                .then_with(|| {
+                    a["index"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .cmp(&b["index"].as_u64().unwrap_or(0))
+                })
+        });
+        top.truncate(5);
+        out["queryFocus"] = json!(focus);
+        out["totalQueryHits"] = json!(total_query_hits);
+        out["topMatchingSections"] = json!(top);
+    }
+    Ok(out)
+}
+
 fn catalog(source: &str) -> Option<ShinzenWorkCatalog> {
     let name = if source == "shinzen" {
         "shinzen-work-catalog.json"
     } else {
         "shoku-shinzen-work-catalog.json"
     };
-    serde_json::from_slice(&std::fs::read(cache_dir().join(name)).ok()?).ok()
+    fast_search::load_work_catalog_fast(&cache_dir().join(name), SHINZEN_WORK_CATALOG_INDEX_VERSION)
 }
 
 fn is_plain_text_path(path: &Path) -> bool {
@@ -797,6 +1383,82 @@ fn preview(raw: &str, cjk: bool) -> String {
 }
 
 pub fn render(value: &Value) -> String {
+    if let Some(batch) = value["batchResults"].as_array() {
+        let mut out = format!(
+            "# batch-search ({} queries, source: {})\n",
+            batch.len(),
+            value["source"].as_str().unwrap_or("local")
+        );
+        for (i, item) in batch.iter().enumerate() {
+            let q = item["query"].as_str().unwrap_or("");
+            if item.get("corpora").is_some() {
+                out.push_str(&format!("\n## [{}] {}\n{}", i + 1, q, render(item)));
+            } else {
+                let total = item["totalFilesMatched"].as_u64().unwrap_or(0);
+                out.push_str(&format!(
+                    "\n## [{}] {}  ({} matching files)\n",
+                    i + 1,
+                    q,
+                    total
+                ));
+                if let Some(hits) = item["results"].as_array() {
+                    for h in hits {
+                        out.push_str(&format!(
+                            "  {}  {}\n",
+                            h["file_id"].as_str().unwrap_or(""),
+                            h["title"].as_str().unwrap_or("")
+                        ));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    if let Some(sections) = value["sections"].as_array() {
+        let mut out = format!(
+            "# outline {}  {}  ({} sections, {} chars, {} lines)\n",
+            value["matchedId"].as_str().unwrap_or(""),
+            value["title"].as_str().unwrap_or(""),
+            sections.len(),
+            value["totalChars"].as_u64().unwrap_or(0),
+            value["totalLines"].as_u64().unwrap_or(0),
+        );
+        if let Some(focus) = value["queryFocus"].as_str() {
+            out.push_str(&format!(
+                "# focus: '{}' ({} hits across sections)\n",
+                focus,
+                value["totalQueryHits"].as_u64().unwrap_or(0)
+            ));
+        }
+        for s in sections {
+            let level = s["level"].as_u64().unwrap_or(1) as usize;
+            let indent = "  ".repeat(level.saturating_sub(1));
+            let loc = s["lb"]
+                .as_str()
+                .map(|lb| format!("lb {lb}"))
+                .or_else(|| s["pageId"].as_str().map(str::to_owned))
+                .or_else(|| s["lineNumber"].as_u64().map(|n| format!("L{n}")))
+                .unwrap_or_default();
+            let hits_tag = s["queryHits"]
+                .as_u64()
+                .filter(|&h| h > 0)
+                .map(|h| format!("  [{h} hits]"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "{indent}- [{}] ({}) {}{}\n",
+                s["kind"].as_str().unwrap_or("sec"),
+                loc,
+                s["title"].as_str().unwrap_or(""),
+                hits_tag
+            ));
+            if let Some(cmd) = s["nextAction"]["command"].as_str() {
+                if s["queryHits"].as_u64().is_none_or(|h| h > 0) {
+                    out.push_str(&format!("{indent}    fetch: {cmd}\n"));
+                }
+            }
+        }
+        return out;
+    }
     if let Some(groups) = value["corpora"].as_array() {
         let mut out = String::new();
         for g in groups {
@@ -911,6 +1573,10 @@ pub fn response(id: Value, value: Result<Value, String>) -> Value {
         Ok(mut value) => {
             let tool = if value.get("quote").is_some() {
                 "verify"
+            } else if value.get("batchResults").is_some() {
+                "batch_search"
+            } else if value.get("sections").is_some() {
+                "outline"
             } else if value.get("corpora").is_some() {
                 "search"
             } else {
@@ -1282,6 +1948,35 @@ mod response_regressions {
         assert_eq!(values[0].1["id"], "y");
         assert!(values[0].1["score"].as_f64().unwrap() >= values[1].1["score"].as_f64().unwrap());
         assert!(values[0].1["score"].as_f64().unwrap() <= 1.0);
+    }
+
+    #[test]
+    fn cbeta_and_plain_outline_extract_sections_and_query_focus() {
+        let xml = concat!(
+            "<TEI><teiHeader><title level=\"m\">金剛般若波羅蜜經</title></teiHeader><text><body>\n",
+            "<lb n=\"0748c15\"/><cb:juan fun=\"open\" n=\"001\"/>\n",
+            "<lb n=\"0748c16\"/><cb:mulu level=\"1\" type=\"分\">法會因由分第一</cb:mulu><head>法會因由分第一</head>\n",
+            "<lb n=\"0748c17\"/>如是我聞。\n",
+            "<lb n=\"0749c20\"/><cb:mulu level=\"1\" type=\"分\">莊嚴淨土分第十</cb:mulu>\n",
+            "<lb n=\"0749c22\"/>應無所住而生其心。\n",
+            "</body></text></TEI>\n",
+        );
+        let secs = extract_cbeta_outline_sections(xml, 2);
+        assert_eq!(secs.len(), 3); // juan + 2 mulu (duplicate <head> deduplicated!)
+        assert_eq!(secs[1].title, "法會因由分第一");
+        assert_eq!(secs[1].lb.as_deref(), Some("0748c16"));
+        assert_eq!(secs[2].title, "莊嚴淨土分第十");
+        let hits_sec1 =
+            count_focus_hits(&xml[secs[1].byte_off..secs[2].byte_off], "応無所住", true);
+        let hits_sec2 = count_focus_hits(&xml[secs[2].byte_off..], "応無所住", true);
+        assert_eq!(hits_sec1, 0);
+        assert_eq!(hits_sec2, 1);
+
+        let md = "# Intro\nHello\n## Yoga\ncittavrttinirodha\n### Deep\nmore\n";
+        let md_secs = extract_plain_outline_sections(md, 2);
+        assert_eq!(md_secs.len(), 2);
+        assert_eq!(md_secs[0].title, "Intro");
+        assert_eq!(md_secs[1].title, "Yoga");
     }
 }
 

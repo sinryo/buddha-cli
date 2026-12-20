@@ -23,6 +23,7 @@ pub mod common_titles;
 pub mod fast_search;
 pub mod operations;
 pub mod path_resolver;
+pub mod photon_index;
 pub mod repo;
 pub mod text_utils;
 
@@ -5152,7 +5153,7 @@ pub fn cbeta_grep(
     };
 
     let mut all_results =
-        if let Some(cand_paths) = fast_search::filter_paths_with_bloom("cbeta", root, query) {
+        if let Some(cand_paths) = photon_index::filter_paths_fast("cbeta", root, query) {
             cbeta_grep_paths(
                 &cand_paths,
                 &matcher,
@@ -5220,6 +5221,10 @@ pub enum GrepOrder {
     Canon,
     /// Files with the most matches first (texts that dwell on the query).
     Matches,
+    /// Local System One deterministic composite ranking: balances Taishō canon tier
+    /// (sūtras > vinaya/śāstra > commentaries > other canons), primary-vs-apparatus hit ratio,
+    /// and match density — keeping authoritative primary passages above apparatus-only hits.
+    Smart,
 }
 
 impl std::str::FromStr for GrepOrder {
@@ -5228,9 +5233,42 @@ impl std::str::FromStr for GrepOrder {
         match s.trim().to_ascii_lowercase().as_str() {
             "canon" => Ok(Self::Canon),
             "matches" => Ok(Self::Matches),
-            other => Err(format!("unknown sort '{other}' (use canon or matches)")),
+            "smart" => Ok(Self::Smart),
+            other => Err(format!(
+                "unknown sort '{other}' (use canon, matches, or smart)"
+            )),
         }
     }
+}
+
+/// Deterministic local System One composite score for CBETA search results (`--sort smart`).
+pub fn smart_cbeta_score(r: &GrepResult) -> f32 {
+    let tier_weight: f32 = if let Some(rest) = r.file_id.strip_prefix('T') {
+        let vol_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let vol: u32 = vol_digits.parse().unwrap_or(99);
+        match vol {
+            1..=21 => 1.00,  // Āgama, Prajñāpāramitā, Mahāyāna sūtras, Tantra
+            22..=32 => 0.78, // Vinaya, Abhidharma, Śāstras
+            33..=55 => 0.48, // Commentaries, School treatises, Histories, Catalogs
+            _ => 0.38,       // Later Taishō supplements (T56-T85)
+        }
+    } else {
+        0.28 // X, J, B, etc.
+    };
+
+    let total_shown = r.matches.len().max(1);
+    let primary_shown = r
+        .matches
+        .iter()
+        .filter(|m| m.section.as_deref() != Some("apparatus"))
+        .count();
+    let apparatus_score: f32 = if primary_shown == 0 {
+        -1.50
+    } else {
+        0.65 * (primary_shown as f32 / total_shown as f32)
+    };
+    let density_score = (r.total_matches as f32).ln_1p() * 0.22;
+    tier_weight + apparatus_score + density_score
 }
 
 /// Like [`cbeta_grep`] but searches the whole corpus, orders by `order`, and also
@@ -5255,13 +5293,6 @@ pub fn cbeta_grep_ordered_page(
     max_matches_per_file: usize,
     order: GrepOrder,
 ) -> (Vec<GrepResult>, usize) {
-    let bloom_paths = fast_search::filter_paths_with_bloom("cbeta", root, query);
-    if let Some(ref bp) = bloom_paths {
-        if bp.is_empty() {
-            return (Vec::new(), 0);
-        }
-    }
-
     let multi_line = query.contains(text_utils::XML_PHRASE_GAP);
     let xml_engine = if multi_line {
         fast_search::XmlPhraseEngine::from_xml_phrase_pattern(query)
@@ -5273,6 +5304,130 @@ pub fn cbeta_grep_ordered_page(
     } else {
         fast_search::PhrasePrefilter::from_raw_literal(query)
     };
+
+    // PHOTON vertical fast path (Canon order + CJK XML phrase):
+    // 1. Intersect BUDINV01 postings in canonical GrepOrder::Canon order (<0.1ms)
+    // 2. Confirm exact match count bottom-up in BUDNRM01 mmap without opening matching XMLs
+    // 3. Top-down expand ONLY the requested page slice `offset..offset+max_results`
+    if order == GrepOrder::Canon {
+        if let (Some(engine), Some(branches), Some(inv), Some(norm)) = (
+            xml_engine.as_ref(),
+            photon_index::canonical_cjk_phrase_branches(query),
+            photon_index::load_inverted_index("cbeta", root),
+            photon_index::load_norm_stream("cbeta", root),
+        ) {
+            if inv.doc_count() == norm.doc_count() {
+                if let Some(cand_docs) = inv.query_doc_ids(query) {
+                    if cand_docs.is_empty() {
+                        return (Vec::new(), 0);
+                    }
+                    let branch_finders: Vec<memchr::memmem::Finder<'static>> = branches
+                        .iter()
+                        .map(|b| memchr::memmem::Finder::new(b.as_bytes()).into_owned())
+                        .collect();
+
+                    enum CbetaConfirmed {
+                        Norm {
+                            doc_id: u32,
+                            norm_hit: usize,
+                            anchor_off: usize,
+                            anchor_count: usize,
+                        },
+                        Full(GrepResult),
+                    }
+
+                    // Rayon preserves exact canonical order of `cand_docs`.
+                    // Defer `note_spans` scan on `lem_bytes` hits until top-down page expansion so
+                    // common queries (e.g., 菩薩 3,918 hits) skip scanning ~800MB of note spans!
+                    let confirmed: Vec<CbetaConfirmed> = cand_docs
+                        .par_iter()
+                        .filter_map(|&doc_id| {
+                            let (lem_bytes, note_spans, anchor_off, anchor_count) =
+                                norm.cjk_doc_slices(doc_id)?;
+                            let mut earliest_hit: Option<usize> = None;
+                            for f in &branch_finders {
+                                if let Some(pos) = f.find(lem_bytes) {
+                                    if earliest_hit.is_none_or(|e| pos < e) {
+                                        earliest_hit = Some(pos);
+                                    }
+                                }
+                            }
+                            if let Some(norm_hit) = earliest_hit {
+                                return Some(CbetaConfirmed::Norm {
+                                    doc_id,
+                                    norm_hit,
+                                    anchor_off,
+                                    anchor_count,
+                                });
+                            }
+                            // Not in `lem_bytes`: reject immediately if `note_spans` also has no
+                            // match (avoids opening false-positive multi-MB XML files!).
+                            if !branch_finders.iter().any(|f| f.find(note_spans).is_some()) {
+                                return None;
+                            }
+                            let rel = inv.rel_path(doc_id)?;
+                            let full_path = root.join(rel);
+                            cbeta_grep_file_xml_engine(
+                                &full_path,
+                                engine,
+                                prefilter.as_ref(),
+                                max_matches_per_file,
+                            )
+                            .map(CbetaConfirmed::Full)
+                        })
+                        .collect();
+
+                    let total = confirmed.len();
+                    if offset >= total || max_results == 0 {
+                        return (Vec::new(), total);
+                    }
+                    let end = (offset + max_results).min(total);
+                    let mut page: Vec<GrepResult> = confirmed[offset..end]
+                        .par_iter()
+                        .filter_map(|item| match item {
+                            CbetaConfirmed::Full(r) => Some(r.clone()),
+                            CbetaConfirmed::Norm {
+                                doc_id,
+                                norm_hit,
+                                anchor_off,
+                                anchor_count,
+                            } => {
+                                let rel = inv.rel_path(*doc_id)?;
+                                let full_path = root.join(rel);
+                                let (xo, xl) =
+                                    norm.cjk_anchor_before(*anchor_off, *anchor_count, *norm_hit);
+                                let anchor = if xo > 64 * 1024 {
+                                    let has_note_hit = norm.cjk_doc_slices(*doc_id).is_some_and(
+                                        |(_, ns, _, _)| {
+                                            branch_finders.iter().any(|f| f.find(ns).is_some())
+                                        },
+                                    );
+                                    (!has_note_hit).then_some((xo, xl))
+                                } else {
+                                    None
+                                };
+                                cbeta_grep_file_xml_engine_at(
+                                    &full_path,
+                                    engine,
+                                    anchor,
+                                    max_matches_per_file,
+                                )
+                            }
+                        })
+                        .collect();
+                    fill_cbeta_metadata(&mut page);
+                    return (page, total);
+                }
+            }
+        }
+    }
+
+    let bloom_paths = photon_index::filter_paths_fast("cbeta", root, query);
+    if let Some(ref bp) = bloom_paths {
+        if bp.is_empty() {
+            return (Vec::new(), 0);
+        }
+    }
 
     let cached_paths;
     let paths: &[PathBuf] = if let Some(ref bp) = bloom_paths {
@@ -5305,19 +5460,32 @@ pub fn cbeta_grep_ordered_page(
 
     let total = all.len();
     let taisho = |r: &GrepResult| r.file_path.contains("/T/");
-    all.sort_by(|a, b| {
-        taisho(b).cmp(&taisho(a)).then_with(|| match order {
-            GrepOrder::Canon => a
-                .file_id
-                .cmp(&b.file_id)
-                .then_with(|| a.file_path.cmp(&b.file_path)),
-            GrepOrder::Matches => b
-                .total_matches
-                .cmp(&a.total_matches)
-                .then_with(|| a.file_id.cmp(&b.file_id))
-                .then_with(|| a.file_path.cmp(&b.file_path)),
-        })
-    });
+    match order {
+        GrepOrder::Smart => {
+            all.sort_by(|a, b| {
+                smart_cbeta_score(b)
+                    .total_cmp(&smart_cbeta_score(a))
+                    .then_with(|| a.file_id.cmp(&b.file_id))
+                    .then_with(|| a.file_path.cmp(&b.file_path))
+            });
+        }
+        GrepOrder::Canon | GrepOrder::Matches => {
+            all.sort_by(|a, b| {
+                taisho(b).cmp(&taisho(a)).then_with(|| match order {
+                    GrepOrder::Canon => a
+                        .file_id
+                        .cmp(&b.file_id)
+                        .then_with(|| a.file_path.cmp(&b.file_path)),
+                    GrepOrder::Matches => b
+                        .total_matches
+                        .cmp(&a.total_matches)
+                        .then_with(|| a.file_id.cmp(&b.file_id))
+                        .then_with(|| a.file_path.cmp(&b.file_path)),
+                    GrepOrder::Smart => unreachable!(),
+                })
+            });
+        }
+    }
     let mut page: Vec<GrepResult> = all.into_iter().skip(offset).take(max_results).collect();
     fill_cbeta_metadata(&mut page);
     (page, total)
@@ -5708,6 +5876,39 @@ fn cbeta_grep_file_xml_engine(
         }
         engine.search_bytes(&bytes, max_matches_per_file)
     };
+    cbeta_hits_to_grep_result(p, hits)
+}
+
+fn cbeta_grep_file_xml_engine_at(
+    p: &Path,
+    engine: &fast_search::XmlPhraseEngine,
+    anchor: Option<(usize, usize)>,
+    max_matches_per_file: usize,
+) -> Option<GrepResult> {
+    let file = File::open(p).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let hits = if len >= 64 * 1024 {
+        let mmap = unsafe { memmap2::Mmap::map(&file).ok()? };
+        if let Some((xml_off, base_line)) = anchor {
+            if xml_off < mmap.len() {
+                let h = engine.search_bytes_from(&mmap[xml_off..], max_matches_per_file, base_line);
+                if !h.is_empty() {
+                    return cbeta_hits_to_grep_result(p, h);
+                }
+            }
+        }
+        engine.search_bytes(&mmap, max_matches_per_file)
+    } else {
+        let bytes = std::fs::read(p).ok()?;
+        engine.search_bytes(&bytes, max_matches_per_file)
+    };
+    cbeta_hits_to_grep_result(p, hits)
+}
+
+fn cbeta_hits_to_grep_result(p: &Path, hits: Vec<fast_search::XmlPhraseHit>) -> Option<GrepResult> {
     if hits.is_empty() {
         return None;
     }
@@ -5869,14 +6070,202 @@ fn ripgrep_search_content(
     results
 }
 
+/// PHOTON vertical fast path for Tipitaka (UTF-16LE XML):
+/// Uses `tipitaka-inv.bin` + pre-decoded `tipitaka-norm.bin` to find exact matching line numbers
+/// without compiling slow `--loose` regexes or scanning raw UTF-16LE files line-by-line.
+fn tipitaka_grep_photon(
+    root: &Path,
+    query: &str,
+    max_results: usize,
+    max_matches_per_file: usize,
+) -> Option<Vec<GrepResult>> {
+    let inv = photon_index::load_inverted_index("tipitaka", root)?;
+    let norm = photon_index::load_norm_stream("tipitaka", root)?;
+    if inv.doc_count() != norm.doc_count() {
+        return None;
+    }
+    let loose_matcher =
+        photon_index::IndicLooseLineMatcher::from_query(query).filter(|m| m.has_direct_needles());
+    let strict_needle = if loose_matcher.is_none() {
+        photon_index::strict_folded_needle(query)
+    } else {
+        None
+    };
+    if loose_matcher.is_none() && strict_needle.is_none() {
+        return None;
+    }
+    let cand_docs = inv.query_doc_ids(query)?;
+    if cand_docs.is_empty() {
+        return Some(Vec::new());
+    }
+    let strict_finder = strict_needle
+        .as_ref()
+        .map(|n| memchr::memmem::Finder::new(n).into_owned());
+    let strict_regex = if loose_matcher.is_none() {
+        Some(
+            RegexMatcherBuilder::new()
+                .case_insensitive(true)
+                .multi_line(true)
+                .build(query)
+                .ok()?,
+        )
+    } else {
+        None
+    };
+
+    let mut results: Vec<GrepResult> = cand_docs
+        .par_iter()
+        .filter_map(|&doc_id| {
+            let (folded_bytes, _, _, _) = norm.indic_doc_info(doc_id)?;
+            // Quick pre-check & collect candidate line numbers from pre-folded UTF-8 stream
+            let mut cand_lines: Vec<usize> = Vec::new();
+            if let Some(ref lm) = loose_matcher {
+                lm.for_each_folded_line(folded_bytes, |ln| {
+                    cand_lines.push(ln);
+                    // Collect a generous cap to tolerate rare z/s false positives before verifying
+                    cand_lines.len() < max_matches_per_file.saturating_mul(4).max(16)
+                });
+            } else if let Some(ref finder) = strict_finder {
+                photon_index::for_each_folded_needle_line(folded_bytes, finder, |ln| {
+                    cand_lines.push(ln);
+                    cand_lines.len() < max_matches_per_file.saturating_mul(8).max(32)
+                });
+            }
+            if cand_lines.is_empty() {
+                return None;
+            }
+            let rel = inv.rel_path(doc_id)?;
+            let p = root.join(rel);
+            let content = read_file_with_encoding(&p)?;
+
+            // Verify only the candidate lines (or fall back to streaming all folded hits if needed)
+            let mut grep_matches: Vec<GrepMatch> = Vec::new();
+            let mut all_lines_iter = content.lines().enumerate();
+            let mut last_idx = 0usize;
+            let mut target_iter = cand_lines.iter().copied();
+            let mut next_target = target_iter.next();
+            while let Some(target_ln) = next_target {
+                if grep_matches.len() >= max_matches_per_file {
+                    break;
+                }
+                let advance = target_ln.saturating_sub(1).saturating_sub(last_idx);
+                let Some((idx, line)) = all_lines_iter.nth(advance) else {
+                    break;
+                };
+                last_idx = idx + 1;
+                let hit_span = if let Some(ref lm) = loose_matcher {
+                    lm.find_in_line(line)
+                } else if let Some(ref m) = strict_regex {
+                    m.find(line.as_bytes())
+                        .ok()
+                        .flatten()
+                        .map(|mat| (mat.start(), mat.end()))
+                } else {
+                    None
+                };
+                if let Some((ms, me)) = hit_span {
+                    grep_matches.push(GrepMatch {
+                        context: line.to_string(),
+                        highlight: line.get(ms..me).unwrap_or("").to_string(),
+                        juan_number: None,
+                        section: None,
+                        line_number: Some(target_ln),
+                        ..Default::default()
+                    });
+                }
+                next_target = target_iter.next();
+            }
+            if grep_matches.is_empty() {
+                return None;
+            }
+
+            let mut structure_info = Vec::new();
+            let mut reader = Reader::from_str(&content);
+            reader.config_mut().trim_text_start = true;
+            reader.config_mut().trim_text_end = true;
+            let mut buf = Vec::new();
+            let mut events = 0;
+            let mut nikaya = None;
+            let mut book = None;
+            loop {
+                if events > 5000 {
+                    break;
+                }
+                match reader.read_event_into(&mut buf) {
+                    Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                        let name_owned = e.name().as_ref().to_owned();
+                        let name = local_name(&name_owned);
+                        if name == b"div" {
+                            if let (Some(n), Some(type_val)) =
+                                (attr_val(&e, b"n"), attr_val(&e, b"type"))
+                            {
+                                structure_info.push(format!("{}({})", n, type_val));
+                            }
+                        }
+                    }
+                    Ok(Event::Text(t)) => {
+                        let text = t.decode().unwrap_or_default().into_owned();
+                        if nikaya.is_none() && text.trim().len() > 5 {
+                            nikaya = Some(text.trim().to_string());
+                        } else if book.is_none() && text.trim().len() > 3 {
+                            book = Some(text.trim().to_string());
+                        }
+                    }
+                    Ok(Event::Eof) => break,
+                    Err(_) => break,
+                    _ => {}
+                }
+                buf.clear();
+                events += 1;
+            }
+            if let Some(sec) = structure_info.first() {
+                for gm in &mut grep_matches {
+                    gm.section = Some(sec.clone());
+                }
+            }
+            let file_id = stem_from(&p);
+            let title = [nikaya.as_deref(), book.as_deref()]
+                .iter()
+                .filter_map(|&s| s)
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let title = if title.is_empty() {
+                file_id.clone()
+            } else {
+                title
+            };
+            let total_matches = grep_matches.len();
+            Some(GrepResult {
+                file_path: p.to_string_lossy().to_string(),
+                file_id,
+                title,
+                biblio: None,
+                matches: grep_matches,
+                total_matches,
+                fetch_hints: FetchHints {
+                    recommended_parts: vec!["full".to_string()],
+                    total_content_size: Some(format!("{}KB", content.len() / 1024)),
+                    structure_info,
+                },
+            })
+        })
+        .collect();
+    results.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+    results.truncate(max_results);
+    Some(results)
+}
+
 pub fn tipitaka_grep(
     root: &Path,
     query: &str,
     max_results: usize,
     max_matches_per_file: usize,
 ) -> Vec<GrepResult> {
-    // Prefer bloom filter candidates before compiling regex
-    let bloom_paths = fast_search::filter_paths_with_bloom("tipitaka", root, query);
+    if let Some(res) = tipitaka_grep_photon(root, query, max_results, max_matches_per_file) {
+        return res;
+    }
+    // Prefer inverted posting / bloom filter candidates before compiling regex
+    let bloom_paths = photon_index::filter_paths_fast("tipitaka", root, query);
     if let Some(ref bp) = bloom_paths {
         if bp.is_empty() {
             return Vec::new();
@@ -6035,13 +6424,301 @@ pub fn tipitaka_grep(
     results
 }
 
+/// Shared PHOTON vertical fast path for UTF-8 Indic/Research corpora (`gretil`, `sarit`,
+/// `muktabodha`, `research`):
+/// 1. Intersect `BUDINV01` postings (<0.1ms)
+/// 2. Scan pre-folded `BUDNRM01` stream via SIMD `memmem`
+/// 3. `pread` ONLY the 64-line window around candidate lines and verify exact match
+///    (zero `grep_regex` compilation for Latin `--loose` queries!).
+#[allow(clippy::too_many_arguments)]
+fn indic_grep_photon(
+    corpus_name: &str,
+    root: &Path,
+    query: &str,
+    col_filter: Option<&str>,
+    max_results: usize,
+    max_matches_per_file: usize,
+    sort_by_path: bool,
+    is_research: bool,
+) -> Option<Vec<GrepResult>> {
+    let inv = photon_index::load_inverted_index(corpus_name, root)?;
+    let norm = photon_index::load_norm_stream(corpus_name, root)?;
+    if inv.doc_count() != norm.doc_count() {
+        return None;
+    }
+    let loose_matcher =
+        photon_index::IndicLooseLineMatcher::from_query(query).filter(|m| m.has_direct_needles());
+    let strict_needle = if loose_matcher.is_none() {
+        photon_index::strict_folded_needle(query)
+    } else {
+        None
+    };
+    if loose_matcher.is_none() && strict_needle.is_none() {
+        return None;
+    }
+
+    let cand_docs = inv.query_doc_ids(query)?;
+    if cand_docs.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let strict_finder = strict_needle
+        .as_ref()
+        .map(|n| memchr::memmem::Finder::new(n).into_owned());
+    let strict_regex = if loose_matcher.is_none() {
+        Some(
+            RegexMatcherBuilder::new()
+                .case_insensitive(true)
+                .multi_line(true)
+                .build(query)
+                .ok()?,
+        )
+    } else {
+        None
+    };
+
+    let filtered_docs: Vec<u32> = if let Some(wanted) = col_filter {
+        cand_docs
+            .into_iter()
+            .filter(|&did| {
+                inv.rel_path(did).is_some_and(|rel| {
+                    let first_comp = rel.split('/').next().unwrap_or("");
+                    first_comp.eq_ignore_ascii_case(wanted)
+                })
+            })
+            .collect()
+    } else {
+        cand_docs
+    };
+    if filtered_docs.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut results: Vec<GrepResult> = filtered_docs
+        .par_iter()
+        .filter_map(|&doc_id| {
+            let rel = inv.rel_path(doc_id)?;
+            let path = root.join(rel);
+            let (folded_bytes, anchor_off, anchor_count, file_size) =
+                norm.indic_doc_info(doc_id)?;
+            if file_size == u64::MAX {
+                // Rare file containing NUL bytes: fall back to ripgrep for exact BinaryDetection semantics
+                let m = match strict_regex.as_ref() {
+                    Some(r) => r.clone(),
+                    None => RegexMatcherBuilder::new()
+                        .case_insensitive(true)
+                        .multi_line(true)
+                        .build(query)
+                        .ok()?,
+                };
+                let mut searcher = build_reusable_searcher(false);
+                let rg_matches = ripgrep_search_file_with_searcher(
+                    &mut searcher,
+                    &path,
+                    &m,
+                    max_matches_per_file,
+                )?;
+                let actual_size = std::fs::metadata(&path)
+                    .ok()
+                    .map(|md| md.len())
+                    .unwrap_or(0);
+                let grep_matches: Vec<GrepMatch> = rg_matches
+                    .iter()
+                    .map(|rm| {
+                        let highlight = m
+                            .find(rm.line_content.as_bytes())
+                            .ok()
+                            .flatten()
+                            .and_then(|mat| rm.line_content.get(mat.start()..mat.end()))
+                            .unwrap_or("")
+                            .to_string();
+                        GrepMatch {
+                            context: rm.line_content.clone(),
+                            highlight,
+                            juan_number: None,
+                            section: None,
+                            line_number: Some(rm.line_number as usize),
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                let file_id = if is_research {
+                    research_id_for_path(root, &path)
+                } else {
+                    stem_from(&path)
+                };
+                let total_matches = grep_matches.len();
+                return Some(GrepResult {
+                    file_path: path.to_string_lossy().to_string(),
+                    file_id: file_id.clone(),
+                    title: file_id,
+                    biblio: None,
+                    matches: grep_matches,
+                    total_matches,
+                    fetch_hints: FetchHints {
+                        recommended_parts: vec!["full".to_string()],
+                        total_content_size: Some(format!("{}KB", actual_size / 1024)),
+                        structure_info: Vec::new(),
+                    },
+                });
+            }
+
+            let mut reader_opt: Option<photon_index::OrigLineReader<'_>> = None;
+            let mut grep_matches: Vec<GrepMatch> = Vec::new();
+            let mut invalid_utf8 = false;
+
+            if let Some(ref lm) = loose_matcher {
+                lm.for_each_folded_line(folded_bytes, |ln| {
+                    if grep_matches.len() >= max_matches_per_file || invalid_utf8 {
+                        return false;
+                    }
+                    let reader = match reader_opt.as_mut() {
+                        Some(r) => r,
+                        None => {
+                            let Some(r) = photon_index::OrigLineReader::open(
+                                &path,
+                                &norm,
+                                anchor_off,
+                                anchor_count,
+                            ) else {
+                                return false;
+                            };
+                            reader_opt = Some(r);
+                            reader_opt.as_mut().unwrap()
+                        }
+                    };
+                    let Some(line_bytes) = reader.read_line(ln) else {
+                        return true;
+                    };
+                    match std::str::from_utf8(line_bytes) {
+                        Ok(s) => {
+                            let trimmed = s.trim_end();
+                            if let Some((ms, me)) = lm.find_in_line(trimmed) {
+                                grep_matches.push(GrepMatch {
+                                    context: trimmed.to_owned(),
+                                    highlight: trimmed.get(ms..me).unwrap_or("").to_owned(),
+                                    juan_number: None,
+                                    section: None,
+                                    line_number: Some(ln),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            let lossy = String::from_utf8_lossy(line_bytes);
+                            if lm.find_in_line(lossy.trim_end()).is_some() {
+                                invalid_utf8 = true;
+                                return false;
+                            }
+                        }
+                    }
+                    grep_matches.len() < max_matches_per_file
+                });
+            } else if let (Some(ref finder), Some(ref matcher)) = (&strict_finder, &strict_regex) {
+                photon_index::for_each_folded_needle_line(folded_bytes, finder, |ln| {
+                    if grep_matches.len() >= max_matches_per_file || invalid_utf8 {
+                        return false;
+                    }
+                    let reader = match reader_opt.as_mut() {
+                        Some(r) => r,
+                        None => {
+                            let Some(r) = photon_index::OrigLineReader::open(
+                                &path,
+                                &norm,
+                                anchor_off,
+                                anchor_count,
+                            ) else {
+                                return false;
+                            };
+                            reader_opt = Some(r);
+                            reader_opt.as_mut().unwrap()
+                        }
+                    };
+                    let Some(line_bytes) = reader.read_line(ln) else {
+                        return true;
+                    };
+                    // Match raw bytes first (mirrors ripgrep: invalid UTF-8 aborts only on a matched line).
+                    if matcher.find(line_bytes).ok().flatten().is_none() {
+                        return true;
+                    }
+                    let Ok(s) = std::str::from_utf8(line_bytes) else {
+                        invalid_utf8 = true;
+                        return false;
+                    };
+                    let trimmed = s.trim_end();
+                    let highlight = matcher
+                        .find(trimmed.as_bytes())
+                        .ok()
+                        .flatten()
+                        .and_then(|mat| trimmed.get(mat.start()..mat.end()))
+                        .unwrap_or("")
+                        .to_owned();
+                    grep_matches.push(GrepMatch {
+                        context: trimmed.to_owned(),
+                        highlight,
+                        juan_number: None,
+                        section: None,
+                        line_number: Some(ln),
+                        ..Default::default()
+                    });
+                    grep_matches.len() < max_matches_per_file
+                });
+            }
+
+            if invalid_utf8 || grep_matches.is_empty() {
+                return None;
+            }
+
+            let file_id = if is_research {
+                research_id_for_path(root, &path)
+            } else {
+                stem_from(&path)
+            };
+            let total_matches = grep_matches.len();
+            Some(GrepResult {
+                file_path: path.to_string_lossy().to_string(),
+                file_id: file_id.clone(),
+                title: file_id,
+                biblio: None,
+                matches: grep_matches,
+                total_matches,
+                fetch_hints: FetchHints {
+                    recommended_parts: vec!["full".to_string()],
+                    total_content_size: Some(format!("{}KB", file_size / 1024)),
+                    structure_info: Vec::new(),
+                },
+            })
+        })
+        .collect();
+
+    if sort_by_path {
+        results.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        results.truncate(max_results);
+    } else {
+        grep_sort_best_first(&mut results, max_results);
+    }
+    Some(results)
+}
+
 pub fn gretil_grep(
     root: &Path,
     query: &str,
     max_results: usize,
     max_matches_per_file: usize,
 ) -> Vec<GrepResult> {
-    let bloom_paths = fast_search::filter_paths_with_bloom("gretil", root, query);
+    if let Some(res) = indic_grep_photon(
+        "gretil",
+        root,
+        query,
+        None,
+        max_results,
+        max_matches_per_file,
+        true,
+        false,
+    ) {
+        return res;
+    }
+    let bloom_paths = photon_index::filter_paths_fast("gretil", root, query);
     if let Some(ref bp) = bloom_paths {
         if bp.is_empty() {
             return Vec::new();
@@ -6136,7 +6813,19 @@ pub fn sarit_grep(
     max_results: usize,
     max_matches_per_file: usize,
 ) -> Vec<GrepResult> {
-    let bloom_paths = fast_search::filter_paths_with_bloom("sarit", root, query);
+    if let Some(res) = indic_grep_photon(
+        "sarit",
+        root,
+        query,
+        None,
+        max_results,
+        max_matches_per_file,
+        false,
+        false,
+    ) {
+        return res;
+    }
+    let bloom_paths = photon_index::filter_paths_fast("sarit", root, query);
     if let Some(ref bp) = bloom_paths {
         if bp.is_empty() {
             return Vec::new();
@@ -6249,7 +6938,7 @@ fn shinzen_grep_for_collection(
     shoku: bool,
 ) -> Vec<GrepResult> {
     let bloom_name = if shoku { "shoku_shinzen" } else { "shinzen" };
-    let bloom_paths = fast_search::filter_paths_with_bloom(bloom_name, root, query);
+    let bloom_paths = photon_index::filter_paths_fast(bloom_name, root, query);
     if let Some(ref bp) = bloom_paths {
         if bp.is_empty() {
             return Vec::new();
@@ -6488,7 +7177,19 @@ pub fn muktabodha_grep(
     max_results: usize,
     max_matches_per_file: usize,
 ) -> Vec<GrepResult> {
-    let bloom_paths = fast_search::filter_paths_with_bloom("muktabodha", root, query);
+    if let Some(res) = indic_grep_photon(
+        "muktabodha",
+        root,
+        query,
+        None,
+        max_results,
+        max_matches_per_file,
+        false,
+        false,
+    ) {
+        return res;
+    }
+    let bloom_paths = photon_index::filter_paths_fast("muktabodha", root, query);
     if let Some(ref bp) = bloom_paths {
         if bp.is_empty() {
             return Vec::new();
@@ -6585,7 +7286,19 @@ pub fn research_grep(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
-    let bloom_paths = fast_search::filter_paths_with_bloom("research", root, query);
+    if let Some(res) = indic_grep_photon(
+        "research",
+        root,
+        query,
+        col_filter.as_deref(),
+        max_results,
+        max_matches_per_file,
+        false,
+        true,
+    ) {
+        return res;
+    }
+    let bloom_paths = photon_index::filter_paths_fast("research", root, query);
     if let Some(ref bp) = bloom_paths {
         if bp.is_empty() {
             return Vec::new();
@@ -6763,6 +7476,127 @@ pub fn build_corpus_bloom_for_source(source: &str) -> Option<(PathBuf, usize)> {
             let n = paths.len();
             build_corpus_bloom("research", &root, &paths, BLOOM_KIND_INDIC, 4096, false)
                 .map(|p| (p, n))
+        }
+        _ => None,
+    }
+}
+
+/// Build PHOTON vertical search caches (`*-inv.bin` inverted postings for all 8 corpora,
+/// plus `*-norm.bin` pre-normalized streams for `cbeta`, `gretil`, `sarit`, `muktabodha`, `research`).
+/// Returns `(inv_path, norm_path_opt, doc_count)`.
+pub fn build_photon_index_for_source(source: &str) -> Option<(PathBuf, Option<PathBuf>, usize)> {
+    use crate::photon_index::{
+        build_inverted_index, build_norm_stream, INV_KIND_CJK, INV_KIND_INDIC, NRM_KIND_CJK,
+        NRM_KIND_INDIC,
+    };
+    match source {
+        "cbeta" => {
+            let root = path_resolver::cbeta_root();
+            if !root.is_dir() {
+                return None;
+            }
+            let mut paths = collect_xml_paths(&root, |_, name| name.ends_with(".xml"));
+            // Sort in exact GrepOrder::Canon order so BUDINV01/BUDNRM01 doc_ids need zero sorting at query time!
+            paths.sort_by(|a, b| {
+                let ap = a.to_string_lossy();
+                let bp = b.to_string_lossy();
+                let a_t = ap.contains("/T/");
+                let b_t = bp.contains("/T/");
+                b_t.cmp(&a_t)
+                    .then_with(|| stem_from(a).cmp(&stem_from(b)))
+                    .then_with(|| ap.cmp(&bp))
+            });
+            let n = paths.len();
+            let inv = build_inverted_index("cbeta", &root, &paths, INV_KIND_CJK, false)?;
+            let norm = build_norm_stream("cbeta", &root, &paths, NRM_KIND_CJK);
+            Some((inv, norm, n))
+        }
+        "shinzen" => {
+            let root = path_resolver::shinzen_kunten_tei_root();
+            if !root.is_dir() {
+                return None;
+            }
+            let paths = collect_xml_paths(&root, |p, name| {
+                name.ends_with(".xml") && parse_shinzen_volume_page(p).is_some()
+            });
+            let n = paths.len();
+            let inv = build_inverted_index("shinzen", &root, &paths, INV_KIND_CJK, false)?;
+            Some((inv, None, n))
+        }
+        "shoku_shinzen" => {
+            let root = path_resolver::shoku_shinzen_kunten_tei_root();
+            if !root.is_dir() {
+                return None;
+            }
+            let paths = collect_xml_paths(&root, |p, name| {
+                name.ends_with(".xml") && parse_shinzen_volume_page(p).is_some()
+            });
+            let n = paths.len();
+            let inv = build_inverted_index("shoku_shinzen", &root, &paths, INV_KIND_CJK, false)?;
+            Some((inv, None, n))
+        }
+        "tipitaka" => {
+            let root = path_resolver::tipitaka_root();
+            if !root.is_dir() {
+                return None;
+            }
+            let paths = collect_xml_paths(&root, |_, name| {
+                name.ends_with(".xml") && !name.contains("toc") && !name.contains("sitemap")
+            });
+            let n = paths.len();
+            let inv = build_inverted_index("tipitaka", &root, &paths, INV_KIND_INDIC, true)?;
+            let norm = photon_index::build_norm_stream_opts(
+                "tipitaka",
+                &root,
+                &paths,
+                NRM_KIND_INDIC,
+                true,
+            );
+            Some((inv, norm, n))
+        }
+        "gretil" => {
+            let root = path_resolver::gretil_root();
+            if !root.is_dir() {
+                return None;
+            }
+            let paths = collect_xml_paths(&root, |_, name| name.ends_with(".xml"));
+            let n = paths.len();
+            let inv = build_inverted_index("gretil", &root, &paths, INV_KIND_INDIC, false)?;
+            let norm = build_norm_stream("gretil", &root, &paths, NRM_KIND_INDIC);
+            Some((inv, norm, n))
+        }
+        "sarit" => {
+            let root = path_resolver::sarit_root();
+            if !root.is_dir() {
+                return None;
+            }
+            let paths = collect_xml_paths(&root, |p, name| is_sarit_xml(p, name));
+            let n = paths.len();
+            let inv = build_inverted_index("sarit", &root, &paths, INV_KIND_INDIC, false)?;
+            let norm = build_norm_stream("sarit", &root, &paths, NRM_KIND_INDIC);
+            Some((inv, norm, n))
+        }
+        "muktabodha" => {
+            let root = path_resolver::muktabodha_root();
+            if !root.is_dir() {
+                return None;
+            }
+            let paths = collect_xml_paths(&root, |p, name| is_muktabodha_file(p, name));
+            let n = paths.len();
+            let inv = build_inverted_index("muktabodha", &root, &paths, INV_KIND_INDIC, false)?;
+            let norm = build_norm_stream("muktabodha", &root, &paths, NRM_KIND_INDIC);
+            Some((inv, norm, n))
+        }
+        "research" => {
+            let root = path_resolver::research_root();
+            if !root.is_dir() {
+                return None;
+            }
+            let paths = collect_research_paths(&root);
+            let n = paths.len();
+            let inv = build_inverted_index("research", &root, &paths, INV_KIND_INDIC, false)?;
+            let norm = build_norm_stream("research", &root, &paths, NRM_KIND_INDIC);
+            Some((inv, norm, n))
         }
         _ => None,
     }
@@ -7490,14 +8324,16 @@ mod tests_cbeta_index_and_plain {
             )
             .unwrap();
         }
-        for order in [GrepOrder::Canon, GrepOrder::Matches] {
+        for order in [GrepOrder::Canon, GrepOrder::Matches, GrepOrder::Smart] {
             let (all, _) = cbeta_grep_ordered(dir.path(), "dharma", usize::MAX, 5, order);
             let ids = all.iter().map(|r| r.file_id.as_str()).collect::<Vec<_>>();
             assert_eq!(
                 ids,
                 match order {
                     GrepOrder::Canon => vec!["T01n0001", "T01n0002", "T01n0003", "T01n0004"],
-                    GrepOrder::Matches => vec!["T01n0004", "T01n0003", "T01n0002", "T01n0001"],
+                    GrepOrder::Matches | GrepOrder::Smart => {
+                        vec!["T01n0004", "T01n0003", "T01n0002", "T01n0001"]
+                    }
                 }
             );
             let (first, total) = paginate_grep_results(all.clone(), 0, 2);
@@ -7539,6 +8375,36 @@ mod tests_cbeta_index_and_plain {
         assert_eq!(r2.len(), 2);
         assert_eq!(r2[0].file_id, "T01n0002");
         assert_eq!(r2[1].file_id, "T01n0001");
+    }
+
+    #[test]
+    fn smart_cbeta_score_prefers_primary_sutra_over_apparatus_and_commentary() {
+        let make = |file_id: &str, apparatus_only: bool, count: usize| GrepResult {
+            file_path: format!("/x/T/{file_id}.xml"),
+            file_id: file_id.to_string(),
+            title: file_id.to_string(),
+            biblio: None,
+            matches: (0..count)
+                .map(|i| GrepMatch {
+                    context: "x".to_string(),
+                    highlight: "x".to_string(),
+                    section: apparatus_only.then(|| "apparatus".to_string()),
+                    line_number: Some(i + 1),
+                    ..Default::default()
+                })
+                .collect(),
+            total_matches: count,
+            fetch_hints: FetchHints {
+                recommended_parts: vec![],
+                total_content_size: None,
+                structure_info: vec![],
+            },
+        };
+        let sutra_primary = make("T08n0235", false, 1);
+        let commentary_primary = make("T38n1777", false, 2);
+        let sutra_apparatus = make("T01n0001", true, 5);
+        assert!(smart_cbeta_score(&sutra_primary) > smart_cbeta_score(&commentary_primary));
+        assert!(smart_cbeta_score(&commentary_primary) > smart_cbeta_score(&sutra_apparatus));
     }
 }
 

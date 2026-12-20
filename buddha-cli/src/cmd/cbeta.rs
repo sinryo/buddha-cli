@@ -10,7 +10,7 @@ use buddha_core::{
 
 /// Pattern actually handed to the matcher: literal queries become markup/line-break
 /// tolerant phrases; regex input (and the displayed `searchPattern`) stays as compiled.
-fn cbeta_match_pattern(raw: &str, compiled: &str) -> String {
+pub(crate) fn cbeta_match_pattern(raw: &str, compiled: &str) -> String {
     buddha_core::text_utils::phrase_regex_literal(raw, buddha_core::text_utils::XML_PHRASE_GAP)
         .unwrap_or_else(|| compiled.to_string())
 }
@@ -615,6 +615,6 @@ pub fn cbeta_search(
         json,
         super::common::SearchExtra::RecommendedParts,
         offset,
-        serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file,"sort": match order { buddha_core::GrepOrder::Canon => "canon", buddha_core::GrepOrder::Matches => "matches" }}),
+        serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file,"sort": match order { buddha_core::GrepOrder::Canon => "canon", buddha_core::GrepOrder::Matches => "matches", buddha_core::GrepOrder::Smart => "smart" }}),
     )
 }

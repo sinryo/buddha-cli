@@ -217,6 +217,32 @@ fn resolve_cbeta_path_direct_at(root: &Path, id: &str) -> Option<PathBuf> {
     let width = 4usize.saturating_sub(pre.len());
     let num = format!("{}{:0>width$}", pre, digits, width = width);
 
+    // O(1) direct stat fast path when volume is explicitly specified (e.g. T08n0235, T09n0262)
+    if let Some(v) = vol {
+        for vwidth in [2usize, 3usize] {
+            let vdir = format!("{}{:0>vwidth$}", canon, v, vwidth = vwidth);
+            let dir = root.join(&canon).join(&vdir);
+            if !dir.is_dir() {
+                continue;
+            }
+            let exact_file = dir.join(format!("{}n{}{}.xml", vdir, num, suf));
+            if exact_file.is_file() {
+                return Some(exact_file);
+            }
+            if !suf.is_empty() {
+                let alt_suf = if suf.chars().all(|ch| ch.is_ascii_uppercase()) {
+                    suf.to_ascii_lowercase()
+                } else {
+                    suf.to_ascii_uppercase()
+                };
+                let alt_file = dir.join(format!("{}n{}{}.xml", vdir, num, alt_suf));
+                if alt_file.is_file() {
+                    return Some(alt_file);
+                }
+            }
+        }
+    }
+
     let pattern = format!(
         "{}/{}/{}*/{}*n{}*.xml",
         root.display(),

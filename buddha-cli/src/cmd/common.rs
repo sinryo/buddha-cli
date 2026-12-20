@@ -256,7 +256,7 @@ pub(crate) fn indic_grep_summary(
     )
 }
 
-fn corpus_grep_summary_inner(
+pub(crate) fn corpus_grep_summary_to_string(
     fetch_cmd: &str,
     total_matched: Option<usize>,
     pattern: &str,
@@ -268,7 +268,7 @@ fn corpus_grep_summary_inner(
     loose: Option<bool>,
     offset: usize,
     continuation_args: serde_json::Value,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let is_regex = buddha_core::text_utils::looks_like_user_regex(query)
         || (query.contains('|')
             && !matches!(
@@ -313,26 +313,60 @@ fn corpus_grep_summary_inner(
             "jsonrpc":"2.0","id": serde_json::Value::Null,
             "result": { "content": [{"type":"text","text": summary}], "_meta": meta, "structuredContent": search_page_content(&meta) }
         });
-        println!("{}", cli_json(&envelope)?);
+        Ok(format!("{}\n", cli_json(&envelope)?))
     } else {
+        let mut out = String::new();
         if is_regex {
-            println!("# {warning}");
+            out.push_str(&format!("# {warning}\n"));
         }
         if loose == Some(false)
             && !is_regex
             && query.is_ascii()
             && total_matched.unwrap_or(results.len()) == 0
         {
-            println!("# No matches. Retry with --loose to ignore diacritics and case.");
+            out.push_str("# No matches. Retry with --loose to ignore diacritics and case.\n");
         }
-        print!(
-            "{}",
-            render_grep_text(fetch_cmd, total_matched, results, extra, offset)
-        );
+        out.push_str(&render_grep_text(
+            fetch_cmd,
+            total_matched,
+            results,
+            extra,
+            offset,
+        ));
         if total_matched.unwrap_or(results.len()) == 0 {
-            println!("# {}", no_results_hint(fetch_cmd));
+            out.push_str(&format!("# {}\n", no_results_hint(fetch_cmd)));
         }
+        Ok(out)
     }
+}
+
+fn corpus_grep_summary_inner(
+    fetch_cmd: &str,
+    total_matched: Option<usize>,
+    pattern: &str,
+    query: &str,
+    results: &[buddha_core::GrepResult],
+    hint: &str,
+    json: bool,
+    extra: SearchExtra,
+    loose: Option<bool>,
+    offset: usize,
+    continuation_args: serde_json::Value,
+) -> anyhow::Result<()> {
+    let rendered = corpus_grep_summary_to_string(
+        fetch_cmd,
+        total_matched,
+        pattern,
+        query,
+        results,
+        hint,
+        json,
+        extra,
+        loose,
+        offset,
+        continuation_args,
+    )?;
+    print!("{rendered}");
     Ok(())
 }
 
@@ -772,44 +806,53 @@ pub(crate) fn cli_json(value: &serde_json::Value) -> serde_json::Result<String> 
     serde_json::to_string(&value)
 }
 
-pub(crate) fn print_operation(value: serde_json::Value, json: bool) -> anyhow::Result<()> {
+pub(crate) fn operation_to_string(value: serde_json::Value, json: bool) -> anyhow::Result<String> {
     let mut value = value;
     cli_actions(&mut value);
     if json {
-        println!(
-            "{}",
+        Ok(format!(
+            "{}\n",
             serde_json::to_string(&buddha_core::operations::response(
                 serde_json::Value::Null,
                 Ok(value)
             ))?
-        );
+        ))
     } else if value.get("quote").is_some() {
-        print_verify(&value);
+        Ok(format_verify(&value))
     } else {
-        println!("{}", buddha_core::operations::render(&value));
+        Ok(format!("{}\n", buddha_core::operations::render(&value)))
     }
+}
+
+pub(crate) fn print_operation(value: serde_json::Value, json: bool) -> anyhow::Result<()> {
+    print!("{}", operation_to_string(value, json)?);
     Ok(())
 }
 
-fn print_verify(value: &serde_json::Value) {
+fn format_verify(value: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     let field = |key: &str| value[key].as_str().unwrap_or("");
-    println!(
+    let _ = writeln!(
+        out,
         "# verify {}: {}  |  {}",
         field("id"),
         field("status"),
         field("citation")
     );
     if value["locationMismatch"] == true {
-        println!(
+        let _ = writeln!(
+            out,
             "Not found at the requested location; found at {}.",
             field("citation")
         );
     }
     if let Some(text) = value["text"].as_str() {
-        println!("{text}");
+        let _ = writeln!(out, "{text}");
     }
     if field("status") == "partial" {
-        println!(
+        let _ = writeln!(
+            out,
             "matched: {}; mismatch after {} characters; remaining quote: {}",
             field("matchedQuote"),
             field("quoteBefore").chars().count() + field("matchedQuote").chars().count(),
@@ -817,7 +860,8 @@ fn print_verify(value: &serde_json::Value) {
         );
     }
     if let Some(diffs) = value["differences"].as_array().filter(|a| !a.is_empty()) {
-        println!(
+        let _ = writeln!(
+            out,
             "differences: {}",
             diffs
                 .iter()
@@ -833,10 +877,11 @@ fn print_verify(value: &serde_json::Value) {
     if let Some(actions) = value["nextActions"].as_array() {
         for action in actions {
             if let Some(command) = action["command"].as_str() {
-                println!("next: {command}");
+                let _ = writeln!(out, "next: {command}");
             }
         }
     }
+    out
 }
 
 #[derive(Debug)]
