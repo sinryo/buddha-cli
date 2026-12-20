@@ -582,7 +582,14 @@ fn research_corpus_supports_symlink_search_title_and_fetch() {
     assert_eq!(res["source"], "research");
     assert!(res["text"].as_str().unwrap().contains("Prajnakaragupta"));
 
-    let uni = c.json(&["search", "--query", "Hetubindu", "--source", "research", "--json"]);
+    let uni = c.json(&[
+        "search",
+        "--query",
+        "Hetubindu",
+        "--source",
+        "research",
+        "--json",
+    ]);
     assert_eq!(uni["result"]["_meta"]["totalFilesMatched"], 1);
     assert_eq!(
         uni["result"]["_meta"]["results"][0]["file_id"],

@@ -16,6 +16,47 @@ fn cbeta_match_pattern(raw: &str, compiled: &str) -> String {
 }
 
 pub fn cbeta_title_search(query: &str, limit: usize, json: bool) -> anyhow::Result<()> {
+    let json_path = buddha_core::path_resolver::cache_dir().join("cbeta-index.json");
+    if let Some(bin_hits) = buddha_core::fast_search::search_index_bin_best_match(
+        &json_path,
+        query,
+        limit,
+        false,
+        buddha_core::fast_search::IndexValidator::Basic,
+    ) {
+        let common_ids: Vec<&str> = buddha_core::common_titles::common_title_matches(query)
+            .into_iter()
+            .filter(|c| c.local)
+            .map(|c| c.id)
+            .collect();
+        let common_entries = if common_ids.is_empty() {
+            Vec::new()
+        } else {
+            buddha_core::fast_search::find_index_bin_entries_by_ids(&json_path, &common_ids)
+                .unwrap_or_default()
+        };
+        let mut owned: Vec<(f32, buddha_core::IndexEntry)> = bin_hits;
+        if !common_entries.is_empty() {
+            owned.retain(|(_, e)| !common_entries.iter().any(|c| c.id == e.id));
+            for (i, e) in common_entries.into_iter().enumerate() {
+                owned.insert(i, (1.0, e));
+            }
+            owned.truncate(limit);
+        }
+        let hits: Vec<crate::ScoredHit<'_>> = owned
+            .iter()
+            .map(|(score, entry)| crate::ScoredHit {
+                entry,
+                score: *score,
+            })
+            .collect();
+        return super::common::print_title_search(
+            &hits,
+            json,
+            super::common::TitleIdSource::EntryId,
+            false,
+        );
+    }
     let idx = load_or_build_cbeta_index_cli();
     let mut hits = super::super::best_match(&idx, query, limit);
     // Common names (法華経 → 妙法蓮華經 T0262) lead, ahead of commentaries whose titles
@@ -308,15 +349,14 @@ pub fn cbeta_pipeline(args: &crate::Commands) -> anyhow::Result<()> {
     {
         let root = cbeta_root();
         let q = compile_query(query, FuzzyMode::CjkVariant, false, false).0;
-        let (results, _) = buddha_core::cbeta_grep_ordered(
+        let (results, total) = buddha_core::cbeta_grep_ordered_page(
             &root,
             &cbeta_match_pattern(query, &q),
-            usize::MAX,
+            *offset,
+            *max_results,
             *max_matches_per_file,
             buddha_core::GrepOrder::Canon,
         );
-
-        let (results, total) = buddha_core::paginate_grep_results(results, *offset, *max_results);
         let mut summary = buddha_core::grep_page_heading(*offset, total, results.len());
         summary.push_str("\n\n");
         let mut suggestions: Vec<serde_json::Value> = Vec::new();
@@ -557,15 +597,14 @@ pub fn cbeta_search(
     json: bool,
 ) -> anyhow::Result<()> {
     let q = compile_query(query, FuzzyMode::CjkVariant, false, false).0;
-    let (results, _) = buddha_core::cbeta_grep_ordered(
+    let (results, total) = buddha_core::cbeta_grep_ordered_page(
         &cbeta_root(),
         &cbeta_match_pattern(query, &q),
-        usize::MAX,
+        offset,
+        max_results,
         max_matches_per_file,
         order,
     );
-
-    let (results, total) = buddha_core::paginate_grep_results(results, offset, max_results);
     super::common::corpus_grep_summary(
         "cbeta-fetch",
         Some(total),

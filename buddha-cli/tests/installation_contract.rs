@@ -177,7 +177,14 @@ fn mcp_missing_corpora_return_structured_error_without_clone() {
     use std::io::Write;
     use std::process::Stdio;
     let f = Fixture::new();
-    for corpus in ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "research"] {
+    for corpus in [
+        "cbeta",
+        "tipitaka",
+        "gretil",
+        "sarit",
+        "muktabodha",
+        "research",
+    ] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_buddha"))
             .env("BUDDHA_DIR", &f.0)
             .env("PATH", f.0.join("no-git"))

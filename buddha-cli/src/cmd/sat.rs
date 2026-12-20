@@ -101,7 +101,11 @@ pub(crate) fn sat_wrap7_build_url(
     if !fields.trim().is_empty() {
         url.push_str(&format!("&fl={}", urlencoding::encode(fields)));
     }
-    let joined_fq: Vec<&str> = fq.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let joined_fq: Vec<&str> = fq
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     if !joined_fq.is_empty() {
         url.push_str(&format!(
             "&fq={}",
@@ -537,8 +541,9 @@ pub fn sat_fetch(
                     url_final
                 );
                 if let Some(uid) = useid {
-                    if let Some(first_start) =
-                        matches_json[0].get("windowStartChar").and_then(|v| v.as_u64())
+                    if let Some(first_start) = matches_json[0]
+                        .get("windowStartChar")
+                        .and_then(|v| v.as_u64())
                     {
                         header.push_str(&format!(
                             "# fetch wider slice: buddha sat-fetch --useid '{}' --start-char {} --max-chars 3000 --text\n",

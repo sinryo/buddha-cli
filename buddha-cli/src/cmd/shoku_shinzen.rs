@@ -404,7 +404,7 @@ pub fn shoku_shinzen_index(root: Option<PathBuf>, out: Option<PathBuf>) -> anyho
     if let Some(parent) = outp.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&outp, serde_json::to_vec(&entries)?)?;
+    buddha_core::fast_search::write_index_entries_with_bin(&outp, &entries);
     println!(
         "Wrote {} SHOKU_SHINZEN index entries to {}",
         entries.len(),

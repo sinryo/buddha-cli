@@ -93,21 +93,31 @@ pub fn search_all(
         if !path.is_dir() { return json!({"source":source,"status":"skipped","reason":"Local corpus is not installed"}); }
         let cjk = matches!(*source,"cbeta"|"shinzen"|"shoku_shinzen");
         let pattern = if cjk { phrase_regex_literal(query, XML_PHRASE_GAP).unwrap_or_else(||query.into()) } else { indic_query_pattern(query,loose) };
-        let mut hits = match *source {
-            "cbeta" => cbeta_grep_ordered(&path,&pattern,usize::MAX,max_matches,GrepOrder::Canon).0,
-            "tipitaka" => tipitaka_grep(&path,&pattern,usize::MAX,max_matches),
-            "gretil" => gretil_grep(&path,&pattern,usize::MAX,max_matches),
-            "sarit" => sarit_grep(&path,&pattern,usize::MAX,max_matches),
-            "muktabodha" => muktabodha_grep(&path,&pattern,usize::MAX,max_matches),
-            "shinzen" => shinzen_grep(&path,query,usize::MAX,max_matches),
-            "shoku_shinzen" => shoku_shinzen_grep(&path,query,usize::MAX,max_matches),
-            "research" => research_grep(&path,&pattern,None,usize::MAX,max_matches), _ => unreachable!(),
+        let page_limit = max_results.min(3);
+        let (mut page_hits, total) = match *source {
+            "cbeta" => cbeta_grep_ordered_page(&path, &pattern, offset, page_limit, max_matches, GrepOrder::Canon),
+            _ => {
+                let hits = match *source {
+                    "tipitaka" => tipitaka_grep(&path, &pattern, usize::MAX, max_matches),
+                    "gretil" => gretil_grep(&path, &pattern, usize::MAX, max_matches),
+                    "sarit" => sarit_grep(&path, &pattern, usize::MAX, max_matches),
+                    "muktabodha" => muktabodha_grep(&path, &pattern, usize::MAX, max_matches),
+                    "shinzen" => shinzen_grep(&path, query, usize::MAX, max_matches),
+                    "shoku_shinzen" => shoku_shinzen_grep(&path, query, usize::MAX, max_matches),
+                    "research" => research_grep(&path, &pattern, None, usize::MAX, max_matches),
+                    _ => unreachable!(),
+                };
+                let total = hits.len();
+                let page: Vec<GrepResult> = hits.into_iter().skip(offset).take(page_limit).collect();
+                (page, total)
+            }
         };
-        if matches!(*source,"shinzen"|"shoku_shinzen") {
-            if let Some(catalog) = catalog(source) { apply_shinzen_work_titles(&mut hits,&catalog,*source=="shoku_shinzen"); }
+        if !page_hits.is_empty() && matches!(*source, "shinzen" | "shoku_shinzen") {
+            if let Some(catalog) = catalog(source) {
+                apply_shinzen_work_titles(&mut page_hits, &catalog, *source == "shoku_shinzen");
+            }
         }
-        let total = hits.len();
-        let mut results: Vec<Value> = hits.iter().skip(offset).take(3).map(|hit| {
+        let results: Vec<Value> = page_hits.iter().map(|hit| {
             let mut v = serde_json::to_value(hit).unwrap();
             let mut args = json!({"source":source,"id":hit.file_id,"contextBefore":2,"contextAfter":5});
             if let Some(m) = hit.matches.iter().find(|m| m.section.as_deref() != Some("apparatus")) {
@@ -116,7 +126,6 @@ pub fn search_all(
             }
             v["nextAction"]=action("fetch",args); v
         }).collect();
-        results.truncate(max_results);
         json!({"source":source,"status":"ok","totalFilesMatched":total,"results":results,"nextAction":action("search",json!({"source":source,"query":query,"loose":loose}))})
     }).collect();
     let mut remaining = max_results;
@@ -537,10 +546,13 @@ fn verification_chars(doc: &Document) -> Vec<(usize, char, char)> {
     if !matches!(doc.source.as_str(), "shinzen" | "shoku_shinzen") {
         return original;
     }
-    let skip = regex::Regex::new(
-        r"(?s)<(?:note|rdg|sic|add|metamark)\b[^>]*>.*?</(?:note|rdg|sic|add|metamark)>",
-    )
-    .unwrap();
+    static SKIP_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let skip = SKIP_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?s)<(?:note|rdg|sic|add|metamark)\b[^>]*>.*?</(?:note|rdg|sic|add|metamark)>",
+        )
+        .unwrap()
+    });
     let clean = skip.replace_all(&doc.xml, "");
     let filtered = body_text(&doc.source, &doc.id, &clean, false);
     let mut cursor = 0;
@@ -956,7 +968,8 @@ pub fn check_direct_candidate(candidate: &mut Value) {
 }
 
 pub fn cbeta_recovery(id: &str) -> Value {
-    let number = regex::Regex::new(r"(?i)^([A-Z]+)(?:\d+n)?(\d+)").unwrap();
+    static NUM_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let number = NUM_RE.get_or_init(|| regex::Regex::new(r"(?i)^([A-Z]+)(?:\d+n)?(\d+)").unwrap());
     let mut candidates = Vec::new();
     if let Some(cap) = number.captures(id) {
         let canon = &cap[1];
@@ -1126,7 +1139,8 @@ pub fn online_search_text(
     page: usize,
 ) -> String {
     let mut out = format!("{total} results\n");
-    let tags = regex::Regex::new(r"<[^>]*>").unwrap();
+    static TAGS_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let tags = TAGS_RE.get_or_init(|| regex::Regex::new(r"<[^>]*>").unwrap());
     for (i, hit) in hits.iter().enumerate() {
         let field = |keys: &[&str]| {
             keys.iter()

@@ -58,7 +58,8 @@ fn jozen_http_client() -> &'static reqwest::blocking::Client {
 }
 
 fn is_valid_jozen_search_html(s: &str) -> bool {
-    !s.trim().is_empty() && (s.contains("result_table") || s.contains("rlt1") || s.contains("該当するデータ"))
+    !s.trim().is_empty()
+        && (s.contains("result_table") || s.contains("rlt1") || s.contains("該当するデータ"))
 }
 
 fn is_valid_jozen_detail_html(s: &str) -> bool {

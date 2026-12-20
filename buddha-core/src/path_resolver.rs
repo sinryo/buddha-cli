@@ -929,7 +929,8 @@ fn parse_vol_page_from_graphic_url(raw_url: &str) -> Option<(usize, usize)> {
             return Some((v, p));
         }
     }
-    let re_en = RE_EN.get_or_init(|| Regex::new(r"(?i)vol(?:ume)?[_-]?(\d+)[/\-](?:page_)?(\d+)").unwrap());
+    let re_en =
+        RE_EN.get_or_init(|| Regex::new(r"(?i)vol(?:ume)?[_-]?(\d+)[/\-](?:page_)?(\d+)").unwrap());
     if let Some(c) = re_en.captures(raw_url) {
         if let (Ok(v), Ok(p)) = (c[1].parse::<usize>(), c[2].parse::<usize>()) {
             return Some((v, p));
@@ -977,12 +978,8 @@ pub fn resolve_shinzen_page_image_at(
                 candidates.push(img_dir.join(format!("第{:02}巻-{:03}.jpg", vol_num, page_num)));
                 candidates.push(img_dir.join(format!("第{:02}巻-{:04}.jpg", vol_num, page_num)));
                 if vol_num == 42 {
-                    candidates.push(
-                        img_dir.join(format!("第42巻（解題）-{:03}.jpg", page_num)),
-                    );
-                    candidates.push(
-                        img_dir.join(format!("第42巻（解題）-{:04}.jpg", page_num)),
-                    );
+                    candidates.push(img_dir.join(format!("第42巻（解題）-{:03}.jpg", page_num)));
+                    candidates.push(img_dir.join(format!("第42巻（解題）-{:04}.jpg", page_num)));
                 }
                 candidates.push(
                     root.join("続真言宗全書")
@@ -1012,7 +1009,11 @@ pub fn resolve_shinzen_page_image_at(
                         .join(format!("page_{:03}.jpg", page_num)),
                 );
                 if vol_num == 42 {
-                    candidates.push(sz_dir.join("解題").join(format!("page_{:03}.png", page_num)));
+                    candidates.push(
+                        sz_dir
+                            .join("解題")
+                            .join(format!("page_{:03}.png", page_num)),
+                    );
                 }
             }
             for cand in candidates {

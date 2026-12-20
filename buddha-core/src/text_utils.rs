@@ -11,22 +11,46 @@ pub fn indic_query_pattern(query: &str, loose: bool) -> String {
     if indic_query_is_regex(query) {
         return query.to_owned();
     }
-    static LATIN: std::sync::OnceLock<Vec<(char, char)>> = std::sync::OnceLock::new();
-    let latin = LATIN.get_or_init(|| {
-        (0..=0x1eff)
-            .filter_map(char::from_u32)
-            .filter_map(|ch| {
-                let base: String = ch
-                    .to_string()
-                    .nfd()
-                    .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
-                    .flat_map(char::to_lowercase)
-                    .collect();
-                let mut chars = base.chars();
-                let base = chars.next()?;
-                (base.is_ascii_alphabetic() && chars.next().is_none()).then_some((ch, base))
-            })
-            .collect()
+    static LATIN_BY_BASE: std::sync::OnceLock<[Vec<char>; 26]> = std::sync::OnceLock::new();
+    let latin_by_base = LATIN_BY_BASE.get_or_init(|| {
+        let mut buckets: [Vec<char>; 26] = std::array::from_fn(|_| Vec::new());
+        for cp in 0u32..=0x1eff {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            // `(?i)` already matches simple uppercase forms from their lowercase counterpart;
+            // keep only lowercase/caseless chars plus rare uppercase chars with multi-char lowercase (e.g. İ).
+            if ch.is_uppercase() && ch.to_lowercase().count() == 1 {
+                continue;
+            }
+            let mut base_char: Option<char> = None;
+            let mut valid = true;
+            for c in ch.to_string().nfd() {
+                if unicode_normalization::char::is_combining_mark(c) {
+                    continue;
+                }
+                for lc in c.to_lowercase() {
+                    if base_char.is_none() && lc.is_ascii_alphabetic() {
+                        base_char = Some(lc);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    break;
+                }
+            }
+            if valid {
+                if let Some(b) = base_char {
+                    let idx = (b as u8 - b'a') as usize;
+                    if idx < 26 {
+                        buckets[idx].push(ch);
+                    }
+                }
+            }
+        }
+        buckets
     });
     let mut out = String::from("(?i)");
     let mut in_ws = false;
@@ -42,59 +66,90 @@ pub fn indic_query_pattern(query: &str, loose: bool) -> String {
             continue;
         }
         in_ws = false;
-        let variants: Vec<char> = if loose {
-            let base: String = ch
-                .to_string()
-                .nfd()
-                .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
-                .flat_map(char::to_lowercase)
-                .collect();
-            if base.len() == 1 && base.as_bytes()[0].is_ascii_alphabetic() {
-                let base = base.chars().next().unwrap();
-                // HK z/S, G/J etc. collapse to the same broad loose classes.
-                let hk_base = match ch {
-                    'G' | 'J' => 'n',
-                    'z' => 's',
-                    _ => base,
-                };
-                latin
-                    .iter()
-                    .filter(|(_, b)| *b == base || *b == hk_base)
-                    .map(|(c, _)| *c)
-                    .collect()
-            } else {
-                vec![ch]
+        if loose {
+            let mut base_char: Option<char> = None;
+            let mut single_ascii = true;
+            for c in ch.to_string().nfd() {
+                if unicode_normalization::char::is_combining_mark(c) {
+                    continue;
+                }
+                for lc in c.to_lowercase() {
+                    if base_char.is_none() && lc.is_ascii_alphabetic() {
+                        base_char = Some(lc);
+                    } else {
+                        single_ascii = false;
+                        break;
+                    }
+                }
             }
-        } else {
-            match ch {
-                'ṃ' | 'ṁ' => vec!['ṃ', 'ṁ'],
-                'Ṃ' | 'Ṁ' => vec!['Ṃ', 'Ṁ'],
-                _ => vec![ch],
+            if single_ascii {
+                if let Some(base) = base_char {
+                    let hk_base = match ch {
+                        'G' | 'J' => 'n',
+                        'z' => 's',
+                        _ => base,
+                    };
+                    // A single character class [...] followed by \p{M}* matches every precomposed
+                    // variant, every NFD sequence, and every partially-composed form (e.g. ṛ + macron)
+                    // without blowing up the regex into dozens of alternations per letter.
+                    out.push('[');
+                    let mut seen = Vec::new();
+                    for b in [base, hk_base] {
+                        let idx = (b as u8 - b'a') as usize;
+                        if idx < 26 {
+                            for &vch in &latin_by_base[idx] {
+                                // Only need lowercase (and caseless) since (?i) is active; keep all for exactness
+                                if !seen.contains(&vch) {
+                                    seen.push(vch);
+                                    if matches!(vch, '\\' | ']' | '-' | '^') {
+                                        out.push('\\');
+                                    }
+                                    out.push(vch);
+                                }
+                            }
+                        }
+                    }
+                    out.push_str("]\\p{M}*");
+                    continue;
+                }
             }
+            out.push_str(&regex::escape(&ch.to_string()));
+            if ch.is_alphabetic() {
+                out.push_str("\\p{M}*");
+            }
+            continue;
+        }
+
+        // Strict (non-loose): NFC/NFD spellings and ṃ/ṁ equivalence
+        let variants: Vec<char> = match ch {
+            'ṃ' | 'ṁ' => vec!['ṃ', 'ṁ'],
+            'Ṃ' | 'Ṁ' => vec!['Ṃ', 'Ṁ'],
+            _ => vec![ch],
         };
         let mut alternatives = Vec::new();
         for variant in variants {
             alternatives.push(regex::escape(&variant.to_string()));
             let decomposed: Vec<char> = variant.to_string().nfd().collect();
-            // Include partially composed spellings too, e.g. ṝ = ṛ + macron.
-            for split in 1..=decomposed.len() {
-                let spelling: String = decomposed[..split]
-                    .iter()
-                    .copied()
-                    .nfc()
-                    .chain(decomposed[split..].iter().copied())
-                    .collect();
-                alternatives.push(regex::escape(&spelling));
+            if decomposed.len() > 1 {
+                for split in 1..=decomposed.len() {
+                    let spelling: String = decomposed[..split]
+                        .iter()
+                        .copied()
+                        .nfc()
+                        .chain(decomposed[split..].iter().copied())
+                        .collect();
+                    alternatives.push(regex::escape(&spelling));
+                }
             }
         }
         alternatives.sort();
         alternatives.dedup();
-        out.push_str("(?:");
-        out.push_str(&alternatives.join("|"));
-        out.push(')');
-        if loose && ch.is_alphabetic() {
-            // Also accept decomposed diacritics on an otherwise plain base letter.
-            out.push_str("\\p{M}*");
+        if alternatives.len() == 1 {
+            out.push_str(&alternatives[0]);
+        } else {
+            out.push_str("(?:");
+            out.push_str(&alternatives.join("|"));
+            out.push(')');
         }
     }
     out
@@ -106,43 +161,103 @@ pub fn indic_query_is_regex(query: &str) -> bool {
 
 /// Normalize string for general matching: NFKD + lower + CJK harmonization + alnum only
 pub fn normalized(s: &str) -> String {
+    if s.is_ascii() {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        return out;
+    }
     // Hot path: avoid repeated `String::replace` passes (O(n * variants)).
     // We normalize by: NFKD -> lowercase -> map common CJK variants -> keep alnum only.
     let mut out = String::with_capacity(s.len());
     for ch in s.nfkd() {
         for lc in ch.to_lowercase() {
             // Map common simplified/variant forms to traditional used frequently in corpora.
-            let mapped = match lc {
-                '経' | '经' => '經',
-                '観' | '观' => '觀',
-                '仏' => '佛',
-                '圣' => '聖',
-                '会' => '會',
-                '后' => '後',
-                '国' => '國',
-                '灵' => '靈',
-                '广' => '廣',
-                '龙' => '龍',
-                '台' => '臺',
-                '体' => '體',
-                '訳' | '译' => '譯',
-                '蔵' => '藏',
-                '禅' => '禪',
-                '浄' | '净' => '淨',
-                '証' | '证' => '證',
-                '覚' | '觉' => '覺',
-                // Common Buddhist variants
-                '弥' => '彌',
-                '倶' => '俱',
-                '舎' => '舍',
-                _ => lc,
-            };
+            let mapped = map_normalized_cjk_char(lc);
             if mapped.is_alphanumeric() {
                 out.push(mapped);
             }
         }
     }
     out
+}
+
+#[inline]
+fn map_normalized_cjk_char(lc: char) -> char {
+    match lc {
+        '経' | '经' => '經',
+        '観' | '观' => '觀',
+        '仏' => '佛',
+        '圣' => '聖',
+        '会' => '會',
+        '后' => '後',
+        '国' => '國',
+        '灵' => '靈',
+        '广' => '廣',
+        '龙' => '龍',
+        '台' => '臺',
+        '体' => '體',
+        '訳' | '译' => '譯',
+        '蔵' => '藏',
+        '禅' => '禪',
+        '浄' | '净' => '淨',
+        '証' | '证' => '證',
+        '覚' | '觉' => '覺',
+        // Common Buddhist variants
+        '弥' => '彌',
+        '倶' => '俱',
+        '舎' => '舍',
+        _ => lc,
+    }
+}
+
+/// Compute `(normalized(s), normalized_with_spaces(s))` in a single NFKD pass.
+pub fn normalized_pair(s: &str) -> (String, String) {
+    if s.is_ascii() {
+        let mut norm = String::with_capacity(s.len());
+        let mut ws = String::with_capacity(s.len());
+        let mut in_ws = true;
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() {
+                let c = b.to_ascii_lowercase() as char;
+                norm.push(c);
+                ws.push(c);
+                in_ws = false;
+            } else if !in_ws {
+                ws.push(' ');
+                in_ws = true;
+            }
+        }
+        if ws.ends_with(' ') {
+            ws.pop();
+        }
+        return (norm, ws);
+    }
+    let mut norm = String::with_capacity(s.len());
+    let mut ws = String::with_capacity(s.len());
+    let mut in_ws = true;
+    for ch in s.nfkd() {
+        for lc in ch.to_lowercase() {
+            let mapped = map_normalized_cjk_char(lc);
+            if mapped.is_alphanumeric() {
+                norm.push(mapped);
+            }
+            if lc.is_alphanumeric() {
+                ws.push(lc);
+                in_ws = false;
+            } else if !in_ws {
+                ws.push(' ');
+                in_ws = true;
+            }
+        }
+    }
+    if ws.ends_with(' ') {
+        ws.pop();
+    }
+    (norm, ws)
 }
 
 /// CJK variant groups for Buddhist corpora: CBETA (Taiwan standard) forms, Japanese
@@ -490,6 +605,20 @@ fn cjk_variant_group(ch: char) -> Option<&'static str> {
     .copied()
 }
 
+pub fn cjk_variant_group_str(ch: char) -> Option<&'static str> {
+    cjk_variant_group(ch)
+}
+
+pub fn cjk_canonical_char(ch: char) -> char {
+    cjk_variant_group(ch)
+        .and_then(|g| g.chars().next())
+        .unwrap_or(ch)
+}
+
+pub fn is_query_punct_char(c: char) -> bool {
+    is_query_punct(c)
+}
+
 /// Map every character to the first member of its variant group and keep only
 /// alphanumerics, for exact name comparison across 新字体/旧字体/簡体字.
 pub fn fold_cjk_variants(s: &str) -> String {
@@ -635,6 +764,23 @@ pub fn ws_cjk_variant_fuzzy_regex_literal(s: &str) -> String {
 
 /// Normalize while preserving token boundaries (non-alnum -> space, then squash)
 pub fn normalized_with_spaces(s: &str) -> String {
+    if s.is_ascii() {
+        let mut out = String::with_capacity(s.len());
+        let mut in_ws = true;
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() {
+                out.push(b.to_ascii_lowercase() as char);
+                in_ws = false;
+            } else if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        }
+        if out.ends_with(' ') {
+            out.pop();
+        }
+        return out;
+    }
     // Hot path: avoid intermediate Vec allocations from split/join.
     let mut out = String::with_capacity(s.len());
     let mut in_ws = true; // suppress leading spaces
@@ -657,6 +803,9 @@ pub fn normalized_with_spaces(s: &str) -> String {
 
 /// Pāli-friendly normalization: fold diacritics to ASCII-ish for fuzzy matching
 pub fn normalized_pali(s: &str) -> String {
+    if s.is_ascii() {
+        return normalized(s);
+    }
     let mut out = String::with_capacity(s.len());
     for ch in s.nfkd() {
         for lc in ch.to_lowercase() {
@@ -690,6 +839,9 @@ pub fn normalized_pali(s: &str) -> String {
 
 /// Sanskrit-friendly normalization: fold IAST diacritics to ASCII-ish
 pub fn normalized_sanskrit(s: &str) -> String {
+    if s.is_ascii() {
+        return normalized(s);
+    }
     let mut out = String::with_capacity(s.len());
     for ch in s.nfkd() {
         for lc in ch.to_lowercase() {
@@ -729,66 +881,108 @@ pub fn normalized_sanskrit(s: &str) -> String {
     out
 }
 
-/// Compute match score with Sanskrit diacritic folding
-pub fn compute_match_score_sanskrit(entry: &IndexEntry, q: &str) -> f32 {
-    let nq = normalized(q);
-    let meta_str = entry
-        .meta
-        .as_ref()
-        .map(|m| {
-            let mut s = String::new();
-            for v in m.values() {
-                if !s.is_empty() {
-                    s.push(' ');
-                }
-                s.push_str(v);
-            }
-            s
-        })
-        .unwrap_or_default();
+#[derive(Clone, Debug)]
+pub struct PrecomputedSanskritQuery {
+    nq: String,
+    nq_ws: String,
+    nq_nospace: String,
+    nq_fold: String,
+    q_tokens: HashSet<String>,
+    q_bigrams: Vec<u16>,
+    q_fold_bigrams: Vec<u16>,
+    has_digit: bool,
+}
+
+impl PrecomputedSanskritQuery {
+    pub fn new(q: &str) -> Self {
+        let (nq, nq_ws) = normalized_pair(q);
+        let nq_nospace = nq_ws.replace(' ', "");
+        let nq_fold = normalized_sanskrit(q);
+        let q_tokens: HashSet<String> = nq_ws.split_whitespace().map(|w| w.to_string()).collect();
+        let q_bigrams = sorted_byte_bigrams(&nq);
+        let q_fold_bigrams = sorted_byte_bigrams(&nq_fold);
+        let has_digit = q.chars().any(|c| c.is_ascii_digit());
+        Self {
+            nq,
+            nq_ws,
+            nq_nospace,
+            nq_fold,
+            q_tokens,
+            q_bigrams,
+            q_fold_bigrams,
+            has_digit,
+        }
+    }
+
+    pub fn normalized(&self) -> &str {
+        self.nq.as_str()
+    }
+}
+
+/// Compute match score with Sanskrit diacritic folding using a precomputed query.
+pub fn compute_match_score_sanskrit_precomputed(
+    entry: &IndexEntry,
+    q: &PrecomputedSanskritQuery,
+) -> f32 {
+    let mut hay_all = String::with_capacity(entry.title.len() + entry.id.len() + 64);
+    hay_all.push_str(&entry.title);
+    hay_all.push(' ');
+    hay_all.push_str(&entry.id);
+    if let Some(m) = &entry.meta {
+        for v in m.values() {
+            hay_all.push(' ');
+            hay_all.push_str(v);
+        }
+    }
     let alias = entry
         .meta
         .as_ref()
         .and_then(|m| m.get("alias").map(|s| s.as_str()))
         .unwrap_or("");
-    let hay_all = format!("{} {} {}", entry.title, entry.id, meta_str);
-    let hay = normalized(&hay_all);
+    let (hay, hay_ws) = normalized_pair(&hay_all);
+    let mut hay_fold_cache: Option<String> = None;
 
-    let mut score = if hay.contains(&nq) {
+    let mut score = if hay.contains(&q.nq) {
         1.0
     } else {
-        let s_char = jaccard(&hay, &nq);
-        let s_tok = token_jaccard(&hay_all, q);
+        let s_char = jaccard_precomputed(&hay, &q.q_bigrams);
+        let s_tok = token_jaccard_from_ws(&hay_ws, &q.q_tokens);
         let hay_fold = normalized_sanskrit(&hay_all);
-        let nq_fold = normalized_sanskrit(q);
-        s_char.max(s_tok).max(jaccard(&hay_fold, &nq_fold))
+        let s_fold = jaccard_precomputed(&hay_fold, &q.q_fold_bigrams);
+        hay_fold_cache = Some(hay_fold);
+        s_char.max(s_tok).max(s_fold)
     };
     if score < 0.95 {
-        let subseq = is_subsequence(&hay, &nq)
-            || is_subsequence(&nq, &hay)
-            || is_subsequence(&normalized_sanskrit(&hay_all), &normalized_sanskrit(q));
+        let subseq = is_subsequence(&hay, &q.nq) || is_subsequence(&q.nq, &hay) || {
+            let hf = hay_fold_cache.get_or_insert_with(|| normalized_sanskrit(&hay_all));
+            is_subsequence(hf, &q.nq_fold)
+        };
         if subseq {
             score = score.max(0.85);
         }
     }
-    let nalias = normalized_with_spaces(alias).replace(' ', "");
-    let nalias_fold = normalized_sanskrit(alias);
-    let nq_nospace = normalized_with_spaces(q).replace(' ', "");
-    if !nalias.is_empty() {
-        if nalias.split_whitespace().any(|a| a == nq_nospace)
-            || nalias.contains(&nq_nospace)
-            || (!nalias_fold.is_empty() && nalias_fold.contains(&normalized_sanskrit(q)))
-        {
-            score = score.max(0.95);
+    if !alias.is_empty() {
+        let nalias = normalized_with_spaces(alias).replace(' ', "");
+        if !nalias.is_empty() {
+            let nalias_fold = normalized_sanskrit(alias);
+            if nalias.split_whitespace().any(|a| a == q.nq_nospace)
+                || nalias.contains(&q.nq_nospace)
+                || (!nalias_fold.is_empty() && nalias_fold.contains(&q.nq_fold))
+            {
+                score = score.max(0.95);
+            }
         }
     }
-    if q.chars().any(|c| c.is_ascii_digit()) {
-        let hws = normalized_with_spaces(&hay_all);
-        if hws.contains(&normalized_with_spaces(q)) {
-            score = (score + 0.05).min(1.0);
-        }
+    if q.has_digit && hay_ws.contains(&q.nq_ws) {
+        score = (score + 0.05).min(1.0);
     }
     score
+}
+
+/// Compute match score with Sanskrit diacritic folding
+pub fn compute_match_score_sanskrit(entry: &IndexEntry, q: &str) -> f32 {
+    let pq = PrecomputedSanskritQuery::new(q);
+    compute_match_score_sanskrit_precomputed(entry, &pq)
 }
 
 pub fn tokenset(s: &str) -> HashSet<String> {
@@ -835,6 +1029,8 @@ pub struct PrecomputedQuery {
     nq_ws: String,
     nq_nospace: String,
     q_tokens: HashSet<String>,
+    q_bigrams: Vec<u16>,
+    q_pali_bigrams: Vec<u16>,
     has_digit: bool,
     use_pali: bool,
     nq_pali: Option<String>,
@@ -842,21 +1038,27 @@ pub struct PrecomputedQuery {
 
 impl PrecomputedQuery {
     pub fn new(q: &str, use_pali: bool) -> Self {
-        let nq = normalized(q);
-        let nq_ws = normalized_with_spaces(q);
+        let (nq, nq_ws) = normalized_pair(q);
         let nq_nospace = nq_ws.replace(' ', "");
         let q_tokens: HashSet<String> = nq_ws.split_whitespace().map(|w| w.to_string()).collect();
+        let q_bigrams = sorted_byte_bigrams(&nq);
         let has_digit = q.chars().any(|c| c.is_ascii_digit());
         let nq_pali = if use_pali {
             Some(normalized_pali(q))
         } else {
             None
         };
+        let q_pali_bigrams = nq_pali
+            .as_deref()
+            .map(sorted_byte_bigrams)
+            .unwrap_or_default();
         Self {
             nq,
             nq_ws,
             nq_nospace,
             q_tokens,
+            q_bigrams,
+            q_pali_bigrams,
             has_digit,
             use_pali,
             nq_pali,
@@ -868,17 +1070,82 @@ impl PrecomputedQuery {
     }
 }
 
-/// Character bigram Jaccard similarity
-pub fn jaccard(a: &str, b: &str) -> f32 {
-    let sa: HashSet<_> = a.as_bytes().windows(2).collect();
-    let sb: HashSet<_> = b.as_bytes().windows(2).collect();
-    let inter = sa.intersection(&sb).count() as f32;
-    let uni = (sa.len() + sb.len()).saturating_sub(inter as usize) as f32;
-    if uni == 0.0 {
+#[inline]
+fn sorted_byte_bigrams(s: &str) -> Vec<u16> {
+    let b = s.as_bytes();
+    if b.len() < 2 {
+        return Vec::new();
+    }
+    let mut v: Vec<u16> = b
+        .windows(2)
+        .map(|w| u16::from_ne_bytes([w[0], w[1]]))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+#[inline]
+fn jaccard_precomputed(a: &str, sb_sorted: &[u16]) -> f32 {
+    let sa = sorted_byte_bigrams(a);
+    if sa.is_empty() && sb_sorted.is_empty() {
+        return 0.0;
+    }
+    let mut inter = 0usize;
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < sa.len() && j < sb_sorted.len() {
+        match sa[i].cmp(&sb_sorted[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let uni = (sa.len() + sb_sorted.len()).saturating_sub(inter);
+    if uni == 0 {
         0.0
     } else {
-        inter / uni
+        inter as f32 / uni as f32
     }
+}
+
+#[inline]
+fn token_jaccard_from_ws(hay_ws: &str, b_tokens: &HashSet<String>) -> f32 {
+    if b_tokens.is_empty() || hay_ws.is_empty() {
+        return 0.0;
+    }
+    let mut uniq: Vec<&str> = Vec::new();
+    let mut inter = 0usize;
+    for tok in hay_ws.split_whitespace() {
+        if uniq.iter().any(|t| *t == tok) {
+            continue;
+        }
+        if b_tokens.contains(tok) {
+            inter += 1;
+        }
+        uniq.push(tok);
+    }
+    let sa_len = uniq.len();
+    let sb_len = b_tokens.len();
+    if sa_len == 0 {
+        return 0.0;
+    }
+    let uni = (sa_len + sb_len).saturating_sub(inter);
+    if uni == 0 {
+        0.0
+    } else {
+        inter as f32 / uni as f32
+    }
+}
+
+/// Character bigram Jaccard similarity
+pub fn jaccard(a: &str, b: &str) -> f32 {
+    let sb = sorted_byte_bigrams(b);
+    jaccard_precomputed(a, &sb)
 }
 
 /// Simple subsequence test (order-preserving containment)
@@ -1014,61 +1281,56 @@ pub fn compute_match_score(entry: &IndexEntry, q: &str, use_pali: bool) -> f32 {
 /// `compute_match_score` variant that avoids per-entry query normalization/tokenization.
 pub fn compute_match_score_precomputed(entry: &IndexEntry, q: &PrecomputedQuery) -> f32 {
     let nq = q.normalized();
-    let meta_str = entry
-        .meta
-        .as_ref()
-        .map(|m| {
-            let mut s = String::new();
-            if q.use_pali {
-                for k in [
-                    "alias",
-                    "alias_prefix",
-                    "nikaya",
-                    "book",
-                    "title",
-                    "subhead",
-                    "subsubhead",
-                    "chapter",
-                    "headsPreview",
-                ]
-                .iter()
-                {
-                    if let Some(v) = m.get(*k) {
-                        if !s.is_empty() {
-                            s.push(' ');
-                        }
-                        s.push_str(v);
-                    }
-                }
-            } else {
-                for v in m.values() {
-                    if !s.is_empty() {
-                        s.push(' ');
-                    }
-                    s.push_str(v);
+    let mut hay_all = String::with_capacity(entry.title.len() + entry.id.len() + 64);
+    hay_all.push_str(&entry.title);
+    hay_all.push(' ');
+    hay_all.push_str(&entry.id);
+    if let Some(m) = &entry.meta {
+        if q.use_pali {
+            for k in [
+                "alias",
+                "alias_prefix",
+                "nikaya",
+                "book",
+                "title",
+                "subhead",
+                "subsubhead",
+                "chapter",
+                "headsPreview",
+            ]
+            .iter()
+            {
+                if let Some(v) = m.get(*k) {
+                    hay_all.push(' ');
+                    hay_all.push_str(v);
                 }
             }
-            s
-        })
-        .unwrap_or_default();
+        } else {
+            for v in m.values() {
+                hay_all.push(' ');
+                hay_all.push_str(v);
+            }
+        }
+    }
     let alias = entry
         .meta
         .as_ref()
         .and_then(|m| m.get("alias").map(|s| s.as_str()))
         .unwrap_or("");
-    let hay_all = format!("{} {} {}", entry.title, entry.id, meta_str);
-    let hay = normalized(&hay_all);
+    let (hay, hay_ws) = normalized_pair(&hay_all);
+    let mut hay_pali_cache: Option<String> = None;
 
     // base similarities
     let mut score = if hay.contains(nq) {
         1.0
     } else {
-        let s_char = jaccard(&hay, nq);
-        let s_tok = token_jaccard_with_tokenset(&hay_all, &q.q_tokens);
+        let s_char = jaccard_precomputed(&hay, &q.q_bigrams);
+        let s_tok = token_jaccard_from_ws(&hay_ws, &q.q_tokens);
         if q.use_pali {
             let hay_pali = normalized_pali(&hay_all);
-            let nq_pali = q.nq_pali.as_deref().unwrap_or("");
-            s_char.max(s_tok).max(jaccard(&hay_pali, nq_pali))
+            let s_pali = jaccard_precomputed(&hay_pali, &q.q_pali_bigrams);
+            hay_pali_cache = Some(hay_pali);
+            s_char.max(s_tok).max(s_pali)
         } else {
             s_char.max(s_tok)
         }
@@ -1079,9 +1341,9 @@ pub fn compute_match_score_precomputed(entry: &IndexEntry, q: &PrecomputedQuery)
         let subseq = is_subsequence(&hay, nq)
             || is_subsequence(nq, &hay)
             || if q.use_pali {
-                let hp = normalized_pali(&hay_all);
+                let hp = hay_pali_cache.get_or_insert_with(|| normalized_pali(&hay_all));
                 let np = q.nq_pali.as_deref().unwrap_or("");
-                !np.is_empty() && is_subsequence(&hp, np)
+                !np.is_empty() && is_subsequence(hp, np)
             } else {
                 false
             };
@@ -1091,31 +1353,99 @@ pub fn compute_match_score_precomputed(entry: &IndexEntry, q: &PrecomputedQuery)
     }
 
     // alias exact/contains boosts
-    let nalias = normalized_with_spaces(alias).replace(' ', "");
-    let nalias_pali = if q.use_pali {
-        normalized_pali(alias)
-    } else {
-        String::new()
-    };
-    if !nalias.is_empty() {
-        if nalias.split_whitespace().any(|a| a == q.nq_nospace)
-            || nalias.contains(&q.nq_nospace)
-            || (q.use_pali
-                && q.nq_pali
-                    .as_deref()
-                    .map(|p| !p.is_empty() && nalias_pali.contains(p))
-                    .unwrap_or(false))
-        {
-            score = score.max(0.95);
+    if !alias.is_empty() {
+        let nalias = normalized_with_spaces(alias).replace(' ', "");
+        if !nalias.is_empty() {
+            let nalias_pali = if q.use_pali {
+                normalized_pali(alias)
+            } else {
+                String::new()
+            };
+            if nalias.split_whitespace().any(|a| a == q.nq_nospace)
+                || nalias.contains(&q.nq_nospace)
+                || (q.use_pali
+                    && q.nq_pali
+                        .as_deref()
+                        .map(|p| !p.is_empty() && nalias_pali.contains(p))
+                        .unwrap_or(false))
+            {
+                score = score.max(0.95);
+            }
         }
     }
 
     // numeric pattern boost (e.g., 12.2)
-    if q.has_digit {
-        let hws = normalized_with_spaces(&hay_all);
-        if hws.contains(&q.nq_ws) {
-            score = (score + 0.05).min(1.0);
-        }
+    if q.has_digit && hay_ws.contains(&q.nq_ws) {
+        score = (score + 0.05).min(1.0);
+    }
+    score
+}
+
+/// Score pre-normalized slices (from zero-copy `BUDIDX02` mmap index) identically to
+/// `compute_match_score_precomputed` (`use_pali = false`).
+pub fn score_precomputed_slices(
+    hay_norm: &str,
+    hay_ws: &str,
+    alias_norm: &str,
+    q: &PrecomputedQuery,
+) -> f32 {
+    let nq = q.normalized();
+    let mut score = if hay_norm.contains(nq) {
+        1.0
+    } else {
+        let s_char = jaccard_precomputed(hay_norm, &q.q_bigrams);
+        let s_tok = token_jaccard_from_ws(hay_ws, &q.q_tokens);
+        s_char.max(s_tok)
+    };
+    if score < 0.95 && (is_subsequence(hay_norm, nq) || is_subsequence(nq, hay_norm)) {
+        score = score.max(0.85);
+    }
+    if !alias_norm.is_empty()
+        && (alias_norm.split_whitespace().any(|a| a == q.nq_nospace)
+            || alias_norm.contains(&q.nq_nospace))
+    {
+        score = score.max(0.95);
+    }
+    if q.has_digit && hay_ws.contains(&q.nq_ws) {
+        score = (score + 0.05).min(1.0);
+    }
+    score
+}
+
+/// Score pre-normalized slices (from zero-copy `BUDIDX02` mmap index) identically to
+/// `compute_match_score_sanskrit_precomputed`.
+pub fn score_sanskrit_precomputed_slices(
+    hay_norm: &str,
+    hay_ws: &str,
+    hay_fold: &str,
+    alias_norm: &str,
+    alias_fold: &str,
+    q: &PrecomputedSanskritQuery,
+) -> f32 {
+    let mut score = if hay_norm.contains(&q.nq) {
+        1.0
+    } else {
+        let s_char = jaccard_precomputed(hay_norm, &q.q_bigrams);
+        let s_tok = token_jaccard_from_ws(hay_ws, &q.q_tokens);
+        let s_fold = jaccard_precomputed(hay_fold, &q.q_fold_bigrams);
+        s_char.max(s_tok).max(s_fold)
+    };
+    if score < 0.95
+        && (is_subsequence(hay_norm, &q.nq)
+            || is_subsequence(&q.nq, hay_norm)
+            || is_subsequence(hay_fold, &q.nq_fold))
+    {
+        score = score.max(0.85);
+    }
+    if !alias_norm.is_empty()
+        && (alias_norm.split_whitespace().any(|a| a == q.nq_nospace)
+            || alias_norm.contains(&q.nq_nospace)
+            || (!alias_fold.is_empty() && alias_fold.contains(&q.nq_fold)))
+    {
+        score = score.max(0.95);
+    }
+    if q.has_digit && hay_ws.contains(&q.nq_ws) {
+        score = (score + 0.05).min(1.0);
     }
     score
 }
@@ -1140,31 +1470,8 @@ pub fn compute_match_score_precomputed_with_hay(
     let mut score = if hay_norm.contains(nq) {
         1.0
     } else {
-        let s_char = jaccard(hay_norm, nq);
-        // Compute token-Jaccard directly from pre-normalized whitespace form without allocating Strings.
-        let mut uniq: Vec<&str> = Vec::new();
-        let mut inter = 0usize;
-        for tok in hay_ws.split_whitespace() {
-            if uniq.iter().any(|t| *t == tok) {
-                continue;
-            }
-            if q.q_tokens.contains(tok) {
-                inter += 1;
-            }
-            uniq.push(tok);
-        }
-        let sa_len = uniq.len();
-        let sb_len = q.q_tokens.len();
-        let s_tok = if sa_len == 0 || sb_len == 0 {
-            0.0
-        } else {
-            let uni = (sa_len + sb_len).saturating_sub(inter);
-            if uni == 0 {
-                0.0
-            } else {
-                inter as f32 / uni as f32
-            }
-        };
+        let s_char = jaccard_precomputed(hay_norm, &q.q_bigrams);
+        let s_tok = token_jaccard_from_ws(hay_ws, &q.q_tokens);
         s_char.max(s_tok)
     };
 
@@ -1180,9 +1487,12 @@ pub fn compute_match_score_precomputed_with_hay(
         .as_ref()
         .and_then(|m| m.get("alias").map(|s| s.as_str()))
         .unwrap_or("");
-    let nalias = normalized_with_spaces(alias).replace(' ', "");
-    if !nalias.is_empty() {
-        if nalias.split_whitespace().any(|a| a == q.nq_nospace) || nalias.contains(&q.nq_nospace) {
+    if !alias.is_empty() {
+        let nalias = normalized_with_spaces(alias).replace(' ', "");
+        if !nalias.is_empty()
+            && (nalias.split_whitespace().any(|a| a == q.nq_nospace)
+                || nalias.contains(&q.nq_nospace))
+        {
             score = score.max(0.95);
         }
     }

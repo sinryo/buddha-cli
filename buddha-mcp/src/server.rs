@@ -8,7 +8,7 @@ use buddha_core::{
     build_cbeta_index, build_gretil_index, build_muktabodha_index, build_research_index,
     build_sarit_index, build_shinzen_index, build_shinzen_work_catalog, build_shoku_shinzen_index,
     build_shoku_shinzen_work_catalog, build_tipitaka_index, cbeta_gaiji_map_fast,
-    cbeta_grep_ordered, extract_cbeta_juan, extract_cbeta_juan_plain,
+    cbeta_grep_ordered_page, extract_cbeta_juan, extract_cbeta_juan_plain,
     extract_cbeta_plain_from_snippet, extract_shinzen_context, extract_shinzen_graphic_url,
     extract_shinzen_text, extract_text, extract_text_around_line_asymmetric, extract_text_opts,
     find_shinzen_work_by_id, find_shinzen_work_for_bibliography, find_shinzen_work_for_page,
@@ -472,14 +472,12 @@ fn search_snippet(context: &str) -> String {
 }
 
 fn load_index(path: &Path) -> Option<Vec<IndexEntry>> {
-    fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+    buddha_core::fast_search::load_index_entries_fast(path)
 }
 
 fn save_index(path: &Path, entries: &Vec<IndexEntry>) -> Result<()> {
     ensure_dir(path.parent().unwrap());
-    fs::write(path, serde_json::to_vec(entries)?)?;
+    buddha_core::fast_search::write_index_entries_with_bin(path, entries);
     Ok(())
 }
 
@@ -2023,11 +2021,7 @@ fn best_match_muktabodha<'a>(
     best_match_sanskrit_cached(entries, q, limit, hay_cache)
 }
 
-fn best_match_research<'a>(
-    entries: &'a [IndexEntry],
-    q: &str,
-    limit: usize,
-) -> Vec<ScoredHit<'a>> {
+fn best_match_research<'a>(entries: &'a [IndexEntry], q: &str, limit: usize) -> Vec<ScoredHit<'a>> {
     let hay_cache = research_title_hay_cache(entries);
     best_match_sanskrit_cached(entries, q, limit, hay_cache)
 }
@@ -3212,7 +3206,10 @@ fn handle_call(id: serde_json::Value, params: &serde_json::Value) -> serde_json:
             .or_else(|| name.strip_suffix("_pipeline"))
             .unwrap_or("")
     };
-    let indic = matches!(source, "tipitaka" | "gretil" | "sarit" | "muktabodha" | "research");
+    let indic = matches!(
+        source,
+        "tipitaka" | "gretil" | "sarit" | "muktabodha" | "research"
+    );
     let loose = args.get("loose").and_then(|v| v.as_bool()).unwrap_or(false);
     if indic
         && loose
@@ -5971,20 +5968,19 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 .and_then(|v| v.parse::<GrepOrder>().ok())
                 .unwrap_or(GrepOrder::Canon);
 
-            let (results, _) = cbeta_grep_ordered(
-                &cbeta_root(),
-                &cbeta_match_pattern(q_raw, &q),
-                usize::MAX,
-                max_matches_per_file,
-                order,
-            );
             let offset = args
                 .get("offset")
                 .or_else(|| args.get("offs"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
-            let (results, total_matched) =
-                buddha_core::paginate_grep_results(results, offset, max_results);
+            let (results, total_matched) = cbeta_grep_ordered_page(
+                &cbeta_root(),
+                &cbeta_match_pattern(q_raw, &q),
+                offset,
+                max_results,
+                max_matches_per_file,
+                order,
+            );
 
             let mut summary = format!(
                 "Found {} of {} files with matches for '{}':\n\n",
@@ -6213,20 +6209,19 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            let (results, _) = cbeta_grep_ordered(
-                &cbeta_root(),
-                &cbeta_match_pattern(q_raw, &q),
-                usize::MAX,
-                max_matches_per_file,
-                GrepOrder::Canon,
-            );
             let offset = args
                 .get("offset")
                 .or_else(|| args.get("offs"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
-            let (results, total_matched) =
-                buddha_core::paginate_grep_results(results, offset, max_results);
+            let (results, total_matched) = cbeta_grep_ordered_page(
+                &cbeta_root(),
+                &cbeta_match_pattern(q_raw, &q),
+                offset,
+                max_results,
+                max_matches_per_file,
+                GrepOrder::Canon,
+            );
 
             // Build summary and suggestions
             let mut summary = format!(
@@ -8781,7 +8776,8 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5) as usize;
 
-            let results = research_grep(&research_root(), &q, col, usize::MAX, max_matches_per_file);
+            let results =
+                research_grep(&research_root(), &q, col, usize::MAX, max_matches_per_file);
             let offset = args
                 .get("offset")
                 .or_else(|| args.get("offs"))
@@ -10321,7 +10317,11 @@ fn sat_wrap7_build_url(
     if !fields.trim().is_empty() {
         base.query_pairs_mut().append_pair("fl", fields);
     }
-    let joined_fq: Vec<&str> = fq.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let joined_fq: Vec<&str> = fq
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     if !joined_fq.is_empty() {
         base.query_pairs_mut()
             .append_pair("fq", &joined_fq.join(","));

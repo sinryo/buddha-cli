@@ -1,3 +1,4 @@
+use buddha_core::fast_search::{load_index_entries_fast, write_index_entries_with_bin};
 use buddha_core::path_resolver::{
     cache_dir, cbeta_root, find_exact_file_by_name, find_tipitaka_content_for_base, gretil_root,
     muktabodha_root, research_root, resolve_cbeta_path_by_id, resolve_gretil_by_id,
@@ -8,14 +9,17 @@ use buddha_core::path_resolver::{
     sarit_root, shinzen_kunten_tei_root, shinzen_library_available, shoku_shinzen_kunten_tei_root,
     shoku_shinzen_library_available, tipitaka_root,
 };
-use buddha_core::text_utils::compute_match_score_sanskrit;
-use buddha_core::text_utils::{compute_match_score_precomputed, normalized, PrecomputedQuery};
+use buddha_core::text_utils::{
+    compute_match_score_precomputed, compute_match_score_sanskrit_precomputed, normalized,
+    PrecomputedQuery, PrecomputedSanskritQuery,
+};
 use buddha_core::{
     build_cbeta_index, build_gretil_index, build_index, build_muktabodha_index,
     build_research_index, build_sarit_index, build_shinzen_index, build_shoku_shinzen_index,
     build_tipitaka_index, extract_text,
 };
 use clap::{CommandFactory, Parser, Subcommand};
+use rayon::prelude::*;
 use serde::Serialize;
 use std::env;
 use std::fs;
@@ -203,7 +207,9 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Search installed local corpora concurrently; script-selects corpora unless --source all.
-    #[command(after_help = "Online corpora: sat-search / sati-search / jozen-search / tibetan-search.")]
+    #[command(
+        after_help = "Online corpora: sat-search / sati-search / jozen-search / tibetan-search."
+    )]
     Search {
         #[arg(long)]
         query: String,
@@ -596,7 +602,9 @@ EXAMPLES:
     /// Fetch local RESEARCH scholarly document by RS:... ID or title query.
     ///
     /// Related: research-title-search, research-search
-    #[command(after_help = "EXAMPLES:\n  buddha research-fetch --id \"RS:OEAW/east/east_index\" --line-number 1 --json")]
+    #[command(
+        after_help = "EXAMPLES:\n  buddha research-fetch --id \"RS:OEAW/east/east_index\" --line-number 1 --json"
+    )]
     ResearchFetch {
         /// Document ID (RS:<collection>/<relpath>) or file stem
         #[arg(long, required_unless_present = "query")]
@@ -659,7 +667,9 @@ EXAMPLES:
     /// Search local RESEARCH scholarly collections by phrase or regex (offline full-text search).
     ///
     /// Related: research-title-search, research-fetch
-    #[command(after_help = "EXAMPLES:\n  buddha research-search --query \"Prajñākaragupta\" --collection oeaw --json")]
+    #[command(
+        after_help = "EXAMPLES:\n  buddha research-search --query \"Prajñākaragupta\" --collection oeaw --json"
+    )]
     ResearchSearch {
         /// Query string (regular expression or phrase)
         #[arg(long)]
@@ -1793,6 +1803,12 @@ EXAMPLES:
         #[arg(long, default_value = "all")]
         source: String,
     },
+    /// Build memory-mapped Bloom filter search accelerators under ~/.buddha/cache/*-bloom.bin
+    BloomRebuild {
+        /// Source to build: cbeta | tipitaka | gretil | sarit | muktabodha | shinzen | shoku_shinzen | research | all
+        #[arg(long, default_value = "all")]
+        source: String,
+    },
     /// Extract plain text from an XML file path (reads from stdin XML if --path omitted)
     ExtractText {
         /// XML input path; omit to read standard input.
@@ -1942,7 +1958,15 @@ fn doctor_warnings(base: &Path) -> Vec<serde_json::Value> {
         {
             continue;
         }
-        if let Ok(contents) = fs::read(&path) {
+        if let Some(sample_paths) =
+            buddha_core::fast_search::load_index_sample_paths_readonly(&path, 10)
+        {
+            for p in sample_paths {
+                if !Path::new(&p).exists() {
+                    warnings.push(serde_json::json!({"code":"stale_index_path", "index":path, "path":p, "message":"Rebuild the affected index after checking corpus paths."}));
+                }
+            }
+        } else if let Ok(contents) = fs::read(&path) {
             if let Ok(serde_json::Value::Array(entries)) =
                 serde_json::from_slice::<serde_json::Value>(&contents)
             {
@@ -2416,9 +2440,9 @@ fn run_cli() -> i32 {
                 let cbeta_out = cache_dir.join("cbeta-index.json");
                 let tipitaka_out = cache_dir.join("tipitaka-index.json");
                 let sarit_out = cache_dir.join("sarit-index.json");
-                fs::write(&cbeta_out, serde_json::to_vec(&cbeta_entries)?)?;
-                fs::write(&tipitaka_out, serde_json::to_vec(&tipitaka_entries)?)?;
-                fs::write(&sarit_out, serde_json::to_vec(&sarit_entries)?)?;
+                write_index_entries_with_bin(&cbeta_out, &cbeta_entries);
+                write_index_entries_with_bin(&tipitaka_out, &tipitaka_entries);
+                write_index_entries_with_bin(&sarit_out, &sarit_entries);
                 println!(
                     "[init] cbeta-index: {} ({} entries)",
                     cbeta_out.to_string_lossy(),
@@ -3168,14 +3192,7 @@ fn run_cli() -> i32 {
                 json,
             } => {
                 let json = should_output_json(global_json, json);
-                cmd::sati::sati_search(
-                    query.as_deref(),
-                    vol.as_deref(),
-                    toc,
-                    pages,
-                    limit,
-                    json,
-                )?;
+                cmd::sati::sati_search(query.as_deref(), vol.as_deref(), toc, pages, limit, json)?;
             }
             Commands::SatiFetch {
                 id,
@@ -3208,7 +3225,7 @@ fn run_cli() -> i32 {
                 if let Some(parent) = outp.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&outp, serde_json::to_vec(&entries)?)?;
+                write_index_entries_with_bin(&outp, &entries);
                 println!(
                     "{}",
                     serde_json::to_string(&IndexResult {
@@ -3233,7 +3250,7 @@ fn run_cli() -> i32 {
                 if let Some(parent) = outp.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&outp, serde_json::to_vec(&entries)?)?;
+                write_index_entries_with_bin(&outp, &entries);
                 println!(
                     "{}",
                     serde_json::to_string(&IndexResult {
@@ -3255,7 +3272,7 @@ fn run_cli() -> i32 {
                 if let Some(parent) = outp.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&outp, serde_json::to_vec(&entries)?)?;
+                write_index_entries_with_bin(&outp, &entries);
                 println!(
                     "{}",
                     serde_json::to_string(&IndexResult {
@@ -3276,7 +3293,7 @@ fn run_cli() -> i32 {
                 if let Some(parent) = outp.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&outp, serde_json::to_vec(&entries)?)?;
+                write_index_entries_with_bin(&outp, &entries);
                 println!(
                     "{}",
                     serde_json::to_string(&IndexResult {
@@ -3293,7 +3310,7 @@ fn run_cli() -> i32 {
                 if let Some(parent) = outp.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&outp, serde_json::to_vec(&entries)?)?;
+                write_index_entries_with_bin(&outp, &entries);
                 println!(
                     "{}",
                     serde_json::to_string(&IndexResult {
@@ -3313,7 +3330,7 @@ fn run_cli() -> i32 {
                 if let Some(parent) = outp.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&outp, serde_json::to_vec(&entries)?)?;
+                write_index_entries_with_bin(&outp, &entries);
                 println!(
                     "{}",
                     serde_json::to_string(&IndexResult {
@@ -3507,7 +3524,75 @@ fn run_cli() -> i32 {
                     }
                 }
 
+                // Also rebuild corpus Bloom filters for fast full-text search
+                let bloom_targets: Vec<&str> = if src == "all" {
+                    vec![
+                        "cbeta",
+                        "tipitaka",
+                        "gretil",
+                        "sarit",
+                        "muktabodha",
+                        "shinzen",
+                        "shoku_shinzen",
+                        "research",
+                    ]
+                } else {
+                    vec![src.as_str()]
+                };
+                let mut bloom_built = serde_json::Map::new();
+                for target in bloom_targets {
+                    if let Some((path, files)) = buddha_core::build_corpus_bloom_for_source(target)
+                    {
+                        progress!(
+                            "[rebuild] Built {} bloom filter ({} files) -> {}",
+                            target,
+                            files,
+                            path.display()
+                        );
+                        bloom_built.insert(target.to_string(), serde_json::json!(files));
+                    }
+                }
+                summary.insert("bloom".to_string(), serde_json::Value::Object(bloom_built));
                 summary.insert("rebuilt".to_string(), serde_json::json!(rebuilt));
+                println!("{}", serde_json::to_string(&summary)?);
+            }
+            Commands::BloomRebuild { source } => {
+                let src = source.to_lowercase();
+                let targets: Vec<&str> = if src == "all" {
+                    vec![
+                        "cbeta",
+                        "tipitaka",
+                        "gretil",
+                        "sarit",
+                        "muktabodha",
+                        "shinzen",
+                        "shoku_shinzen",
+                        "research",
+                    ]
+                } else {
+                    vec![src.as_str()]
+                };
+                let mut summary = serde_json::Map::new();
+                for target in targets {
+                    progress!("[bloom] Building {} bloom filter...", target);
+                    match buddha_core::build_corpus_bloom_for_source(target) {
+                        Some((path, files)) => {
+                            summary.insert(
+                                target.to_string(),
+                                serde_json::json!({
+                                    "files": files,
+                                    "out": path.to_string_lossy()
+                                }),
+                            );
+                        }
+                        None => {
+                            summary.insert(
+                                target.to_string(),
+                                serde_json::json!("skipped:not-installed"),
+                            );
+                        }
+                    }
+                }
                 println!("{}", serde_json::to_string(&summary)?);
             }
             Commands::ExtractText { path } => {
@@ -4077,33 +4162,47 @@ pub(crate) fn best_match<'a>(
     q: &str,
     limit: usize,
 ) -> Vec<ScoredHit<'a>> {
+    if limit == 0 || entries.is_empty() {
+        return Vec::new();
+    }
     let pq = PrecomputedQuery::new(q, false);
     let nq = pq.normalized();
-    // Score everything, then order by the full key below: a top-k cut on score alone
-    // would let id order decide which of many 1.0 ties survive.
-    let mut top: Vec<(f32, &buddha_core::IndexEntry)> = Vec::with_capacity(entries.len());
-    for e in entries.iter() {
-        let mut s = compute_match_score_precomputed(e, &pq);
-        if let Some(meta) = &e.meta {
-            for k in ["author", "editor", "translator", "publisher"].iter() {
-                if let Some(v) = meta.get(*k) {
-                    let nv = normalized(v);
-                    if !nv.is_empty() && (nv.contains(nq) || nq.contains(&nv)) {
-                        s = s.max(0.93);
+    let score_entry =
+        |e: &'a buddha_core::IndexEntry| -> Option<(f32, &'a buddha_core::IndexEntry)> {
+            let mut s = compute_match_score_precomputed(e, &pq);
+            if let Some(meta) = &e.meta {
+                for k in ["author", "editor", "translator", "publisher"].iter() {
+                    if let Some(v) = meta.get(*k) {
+                        let nv = normalized(v);
+                        if !nv.is_empty() && (nv.contains(nq) || nq.contains(&nv)) {
+                            s = s.max(0.93);
+                        }
                     }
                 }
             }
-        }
-        if s > 0.0 {
-            top.push((s, e));
-        }
+            (s > 0.0).then_some((s, e))
+        };
+    let mut top: Vec<(f32, &buddha_core::IndexEntry)> = if entries.len() >= 512 {
+        entries.par_iter().filter_map(score_entry).collect()
+    } else {
+        entries.iter().filter_map(score_entry).collect()
+    };
+    if top.is_empty() {
+        return Vec::new();
+    }
+    // Primary sort is score descending; any entry strictly below the limit-th score can never
+    // enter the top-limit, so filter before computing normalized title tie-break keys.
+    if top.len() > limit {
+        let (_, nth, _) = top.select_nth_unstable_by(limit - 1, |a, b| b.0.total_cmp(&a.0));
+        let cutoff = nth.0;
+        top.retain(|(s, _)| *s >= cutoff);
     }
     // Many entries reach the 1.0 ceiling (a heading or note merely contains the query).
     // Break ties by how the *title* matches, then Taishō first, then text number (sūtras
     // before commentaries), so 金剛般若 → T08n0235 金剛般若波羅蜜經 rather than a commentary.
-    let key = |e: &buddha_core::IndexEntry| {
+    let make_key = |(s, e): (f32, &'a buddha_core::IndexEntry)| {
         let nt = normalized(&e.title);
-        let rank = if nq.is_empty() {
+        let rank: u8 = if nq.is_empty() {
             0
         } else if nt == nq {
             4
@@ -4117,17 +4216,28 @@ pub(crate) fn best_match<'a>(
             0
         };
         let taisho = e.id.starts_with('T') && e.id[1..].starts_with(|c: char| c.is_ascii_digit());
-        (std::cmp::Reverse(rank), !taisho)
+        (s, std::cmp::Reverse(rank), !taisho, e)
     };
-    top.sort_by(|a, b| {
+    let mut keyed: Vec<(
+        f32,
+        std::cmp::Reverse<u8>,
+        bool,
+        &'a buddha_core::IndexEntry,
+    )> = if top.len() >= 256 {
+        top.into_par_iter().map(make_key).collect()
+    } else {
+        top.into_iter().map(make_key).collect()
+    };
+    keyed.sort_by(|a, b| {
         b.0.partial_cmp(&a.0)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| key(a.1).cmp(&key(b.1)))
-            .then_with(|| a.1.id.cmp(&b.1.id))
+            .then_with(|| (a.1, a.2).cmp(&(b.1, b.2)))
+            .then_with(|| a.3.id.cmp(&b.3.id))
     });
-    top.truncate(limit);
-    top.into_iter()
-        .map(|(s, e)| ScoredHit { entry: e, score: s })
+    keyed.truncate(limit);
+    keyed
+        .into_iter()
+        .map(|(s, _, _, e)| ScoredHit { entry: e, score: s })
         .collect()
 }
 
@@ -4135,112 +4245,100 @@ pub(crate) fn best_match<'a>(
 
 pub(crate) fn load_or_build_tipitaka_index_cli() -> Vec<buddha_core::IndexEntry> {
     let out = cache_dir().join("tipitaka-index.json");
-    if let Ok(b) = std::fs::read(&out) {
-        if let Ok(mut v) = serde_json::from_slice::<Vec<buddha_core::IndexEntry>>(&b) {
-            v.retain(|e| !e.path.ends_with(".toc.xml"));
-            let missing = v
-                .iter()
-                .take(10)
-                .filter(|e| !std::path::Path::new(&e.path).exists())
-                .count();
-            let lacks_meta = v.iter().take(10).any(|e| e.meta.is_none());
-            let lacks_heads = v.iter().take(20).any(|e| {
-                e.meta
-                    .as_ref()
-                    .map(|m| !m.contains_key("headsPreview"))
-                    .unwrap_or(true)
-            });
-            let lacks_ver = v.iter().take(10).any(|e| {
-                e.meta
-                    .as_ref()
-                    .and_then(|m| m.get("indexVersion"))
-                    .map(|s| s.as_str() != "tipitaka_index_v2")
-                    .unwrap_or(true)
-            });
-            let lacks_composite = v.iter().take(50).any(|e| {
-                if let Some(m) = &e.meta {
-                    let p = m.get("alias_prefix").map(|s| s.as_str()).unwrap_or("");
-                    if p == "SN" || p == "AN" {
-                        return !m.get("alias").map(|a| a.contains('.')).unwrap_or(false);
-                    }
+    if let Some(mut v) = load_index_entries_fast(&out) {
+        v.retain(|e| !e.path.ends_with(".toc.xml"));
+        let missing = v
+            .iter()
+            .take(10)
+            .filter(|e| !std::path::Path::new(&e.path).exists())
+            .count();
+        let lacks_meta = v.iter().take(10).any(|e| e.meta.is_none());
+        let lacks_heads = v.iter().take(20).any(|e| {
+            e.meta
+                .as_ref()
+                .map(|m| !m.contains_key("headsPreview"))
+                .unwrap_or(true)
+        });
+        let lacks_ver = v.iter().take(10).any(|e| {
+            e.meta
+                .as_ref()
+                .and_then(|m| m.get("indexVersion"))
+                .map(|s| s.as_str() != "tipitaka_index_v2")
+                .unwrap_or(true)
+        });
+        let lacks_composite = v.iter().take(50).any(|e| {
+            if let Some(m) = &e.meta {
+                let p = m.get("alias_prefix").map(|s| s.as_str()).unwrap_or("");
+                if p == "SN" || p == "AN" {
+                    return !m.get("alias").map(|a| a.contains('.')).unwrap_or(false);
                 }
-                false
-            });
-            if !v.is_empty()
-                && missing == 0
-                && !lacks_meta
-                && !lacks_heads
-                && !lacks_ver
-                && !lacks_composite
-            {
-                return v;
             }
+            false
+        });
+        if !v.is_empty()
+            && missing == 0
+            && !lacks_meta
+            && !lacks_heads
+            && !lacks_ver
+            && !lacks_composite
+        {
+            return v;
         }
     }
     let mut entries = build_tipitaka_index(&tipitaka_root());
     entries.retain(|e| !e.path.ends_with(".toc.xml"));
-    let _ = std::fs::create_dir_all(cache_dir());
-    let _ = std::fs::write(&out, serde_json::to_vec(&entries).unwrap_or_default());
+    write_index_entries_with_bin(&out, &entries);
     entries
 }
 
 pub(crate) fn load_or_build_cbeta_index_cli() -> Vec<buddha_core::IndexEntry> {
     let out = cache_dir().join("cbeta-index.json");
-    if let Ok(b) = std::fs::read(&out) {
-        if let Ok(v) = serde_json::from_slice::<Vec<buddha_core::IndexEntry>>(&b) {
-            let missing = v
-                .iter()
-                .take(10)
-                .filter(|e| !std::path::Path::new(&e.path).exists())
-                .count();
-            if !v.is_empty() && missing == 0 {
-                return v;
-            }
+    if let Some(v) = load_index_entries_fast(&out) {
+        let missing = v
+            .iter()
+            .take(10)
+            .filter(|e| !std::path::Path::new(&e.path).exists())
+            .count();
+        if !v.is_empty() && missing == 0 {
+            return v;
         }
     }
     let entries = build_index(&cbeta_root(), None);
-    let _ = std::fs::create_dir_all(cache_dir());
-    let _ = std::fs::write(&out, serde_json::to_vec(&entries).unwrap_or_default());
+    write_index_entries_with_bin(&out, &entries);
     entries
 }
 
 pub(crate) fn load_or_build_gretil_index_cli() -> Vec<buddha_core::IndexEntry> {
     let out = cache_dir().join("gretil-index.json");
-    if let Ok(b) = std::fs::read(&out) {
-        if let Ok(v) = serde_json::from_slice::<Vec<buddha_core::IndexEntry>>(&b) {
-            let missing = v
-                .iter()
-                .take(10)
-                .filter(|e| !std::path::Path::new(&e.path).exists())
-                .count();
-            if !v.is_empty() && missing == 0 {
-                return v;
-            }
+    if let Some(v) = load_index_entries_fast(&out) {
+        let missing = v
+            .iter()
+            .take(10)
+            .filter(|e| !std::path::Path::new(&e.path).exists())
+            .count();
+        if !v.is_empty() && missing == 0 {
+            return v;
         }
     }
     let entries = build_gretil_index(&gretil_root());
-    let _ = std::fs::create_dir_all(cache_dir());
-    let _ = std::fs::write(&out, serde_json::to_vec(&entries).unwrap_or_default());
+    write_index_entries_with_bin(&out, &entries);
     entries
 }
 
 pub(crate) fn load_or_build_sarit_index_cli() -> Vec<buddha_core::IndexEntry> {
     let out = cache_dir().join("sarit-index.json");
-    if let Ok(b) = std::fs::read(&out) {
-        if let Ok(v) = serde_json::from_slice::<Vec<buddha_core::IndexEntry>>(&b) {
-            let missing = v
-                .iter()
-                .take(10)
-                .filter(|e| !std::path::Path::new(&e.path).exists())
-                .count();
-            if !v.is_empty() && missing == 0 {
-                return v;
-            }
+    if let Some(v) = load_index_entries_fast(&out) {
+        let missing = v
+            .iter()
+            .take(10)
+            .filter(|e| !std::path::Path::new(&e.path).exists())
+            .count();
+        if !v.is_empty() && missing == 0 {
+            return v;
         }
     }
     let entries = build_sarit_index(&sarit_root());
-    let _ = std::fs::create_dir_all(cache_dir());
-    let _ = std::fs::write(&out, serde_json::to_vec(&entries).unwrap_or_default());
+    write_index_entries_with_bin(&out, &entries);
     entries
 }
 
@@ -4249,75 +4347,66 @@ pub(crate) fn load_or_build_shinzen_index_cli() -> Vec<buddha_core::IndexEntry> 
         return Vec::new();
     }
     let out = cache_dir().join("shinzen-index.json");
-    if let Ok(b) = std::fs::read(&out) {
-        if let Ok(v) = serde_json::from_slice::<Vec<buddha_core::IndexEntry>>(&b) {
-            let missing = v
-                .iter()
-                .take(10)
-                .filter(|e| !std::path::Path::new(&e.path).exists())
-                .count();
-            let lacks_ver = v.iter().take(10).any(|e| {
-                e.meta
-                    .as_ref()
-                    .and_then(|m| m.get("indexVersion"))
-                    .map(|s| s.as_str() != "shinzen_index_v1")
-                    .unwrap_or(true)
-            });
-            if !v.is_empty() && missing == 0 && !lacks_ver {
-                return v;
-            }
+    if let Some(v) = load_index_entries_fast(&out) {
+        let missing = v
+            .iter()
+            .take(10)
+            .filter(|e| !std::path::Path::new(&e.path).exists())
+            .count();
+        let lacks_ver = v.iter().take(10).any(|e| {
+            e.meta
+                .as_ref()
+                .and_then(|m| m.get("indexVersion"))
+                .map(|s| s.as_str() != "shinzen_index_v1")
+                .unwrap_or(true)
+        });
+        if !v.is_empty() && missing == 0 && !lacks_ver {
+            return v;
         }
     }
     let entries = build_shinzen_index(&shinzen_kunten_tei_root());
-    let _ = std::fs::create_dir_all(cache_dir());
-    let _ = std::fs::write(&out, serde_json::to_vec(&entries).unwrap_or_default());
+    write_index_entries_with_bin(&out, &entries);
     entries
 }
 
 pub(crate) fn load_or_build_muktabodha_index_cli() -> Vec<buddha_core::IndexEntry> {
     let out = cache_dir().join("muktabodha-index.json");
-    if let Ok(b) = std::fs::read(&out) {
-        if let Ok(v) = serde_json::from_slice::<Vec<buddha_core::IndexEntry>>(&b) {
-            let missing = v
-                .iter()
-                .take(10)
-                .filter(|e| !std::path::Path::new(&e.path).exists())
-                .count();
-            if !v.is_empty() && missing == 0 {
-                return v;
-            }
+    if let Some(v) = load_index_entries_fast(&out) {
+        let missing = v
+            .iter()
+            .take(10)
+            .filter(|e| !std::path::Path::new(&e.path).exists())
+            .count();
+        if !v.is_empty() && missing == 0 {
+            return v;
         }
     }
     let entries = build_muktabodha_index(&muktabodha_root());
-    let _ = std::fs::create_dir_all(cache_dir());
-    let _ = std::fs::write(&out, serde_json::to_vec(&entries).unwrap_or_default());
+    write_index_entries_with_bin(&out, &entries);
     entries
 }
 
 pub(crate) fn load_or_build_research_index_cli() -> Vec<buddha_core::IndexEntry> {
     let out = cache_dir().join("research-index.json");
-    if let Ok(b) = std::fs::read(&out) {
-        if let Ok(v) = serde_json::from_slice::<Vec<buddha_core::IndexEntry>>(&b) {
-            let missing = v
-                .iter()
-                .take(10)
-                .filter(|e| !std::path::Path::new(&e.path).exists())
-                .count();
-            let lacks_ver = v.iter().take(10).any(|e| {
-                e.meta
-                    .as_ref()
-                    .and_then(|m| m.get("indexVersion"))
-                    .map(|s| s.as_str() != "research_index_v1")
-                    .unwrap_or(true)
-            });
-            if !v.is_empty() && missing == 0 && !lacks_ver {
-                return v;
-            }
+    if let Some(v) = load_index_entries_fast(&out) {
+        let missing = v
+            .iter()
+            .take(10)
+            .filter(|e| !std::path::Path::new(&e.path).exists())
+            .count();
+        let lacks_ver = v.iter().take(10).any(|e| {
+            e.meta
+                .as_ref()
+                .and_then(|m| m.get("indexVersion"))
+                .map(|s| s.as_str() != "research_index_v1")
+                .unwrap_or(true)
+        });
+        if !v.is_empty() && missing == 0 && !lacks_ver {
+            return v;
         }
     }
     let entries = build_research_index(&research_root());
-    let _ = std::fs::create_dir_all(cache_dir());
-    let _ = std::fs::write(&out, serde_json::to_vec(&entries).unwrap_or_default());
+    write_index_entries_with_bin(&out, &entries);
     entries
 }
 
@@ -4440,28 +4529,25 @@ pub(crate) fn load_or_build_shoku_shinzen_index_cli() -> Vec<buddha_core::IndexE
         return Vec::new();
     }
     let out = cache_dir().join("shoku-shinzen-index.json");
-    if let Ok(b) = std::fs::read(&out) {
-        if let Ok(v) = serde_json::from_slice::<Vec<buddha_core::IndexEntry>>(&b) {
-            let missing = v
-                .iter()
-                .take(10)
-                .filter(|e| !std::path::Path::new(&e.path).exists())
-                .count();
-            let lacks_ver = v.iter().take(10).any(|e| {
-                e.meta
-                    .as_ref()
-                    .and_then(|m| m.get("indexVersion"))
-                    .map(|s| s.as_str() != "shoku_shinzen_index_v1")
-                    .unwrap_or(true)
-            });
-            if !v.is_empty() && missing == 0 && !lacks_ver {
-                return v;
-            }
+    if let Some(v) = load_index_entries_fast(&out) {
+        let missing = v
+            .iter()
+            .take(10)
+            .filter(|e| !std::path::Path::new(&e.path).exists())
+            .count();
+        let lacks_ver = v.iter().take(10).any(|e| {
+            e.meta
+                .as_ref()
+                .and_then(|m| m.get("indexVersion"))
+                .map(|s| s.as_str() != "shoku_shinzen_index_v1")
+                .unwrap_or(true)
+        });
+        if !v.is_empty() && missing == 0 && !lacks_ver {
+            return v;
         }
     }
     let entries = build_shoku_shinzen_index(&shoku_shinzen_kunten_tei_root());
-    let _ = std::fs::create_dir_all(cache_dir());
-    let _ = std::fs::write(&out, serde_json::to_vec(&entries).unwrap_or_default());
+    write_index_entries_with_bin(&out, &entries);
     entries
 }
 
@@ -4531,29 +4617,38 @@ pub(crate) fn best_match_gretil<'a>(
     q: &str,
     limit: usize,
 ) -> Vec<ScoredHit<'a>> {
-    let nq = normalized(q);
-    let mut scored: Vec<(f32, &buddha_core::IndexEntry)> = entries
-        .iter()
-        .map(|e| {
-            let mut s = compute_match_score_sanskrit(e, q);
-            if let Some(meta) = &e.meta {
-                for k in ["author", "editor", "translator", "publisher"].iter() {
-                    if let Some(v) = meta.get(*k) {
-                        let nv = normalized(v);
-                        if !nv.is_empty() && (nv.contains(&nq) || nq.contains(&nv)) {
-                            s = s.max(0.93);
-                        }
+    if limit == 0 || entries.is_empty() {
+        return Vec::new();
+    }
+    let pq = PrecomputedSanskritQuery::new(q);
+    let nq = pq.normalized();
+    let score_entry = |e: &'a buddha_core::IndexEntry| -> (f32, &'a buddha_core::IndexEntry) {
+        let mut s = compute_match_score_sanskrit_precomputed(e, &pq);
+        if let Some(meta) = &e.meta {
+            for k in ["author", "editor", "translator", "publisher"].iter() {
+                if let Some(v) = meta.get(*k) {
+                    let nv = normalized(v);
+                    if !nv.is_empty() && (nv.contains(nq) || nq.contains(&nv)) {
+                        s = s.max(0.93);
                     }
                 }
             }
-            (s, e)
-        })
-        .collect();
+        }
+        (s, e)
+    };
+    let mut scored: Vec<(f32, &buddha_core::IndexEntry)> = if entries.len() >= 512 {
+        entries.par_iter().map(score_entry).collect()
+    } else {
+        entries.iter().map(score_entry).collect()
+    };
     // NaN-safe, deterministic (ties broken by id) — see scored_cmp.
+    if limit < scored.len() {
+        scored.select_nth_unstable_by(limit, scored_cmp);
+        scored.truncate(limit);
+    }
     scored.sort_by(scored_cmp);
     scored
         .into_iter()
-        .take(limit)
         .map(|(s, e)| ScoredHit { entry: e, score: s })
         .collect()
 }
@@ -4741,7 +4836,7 @@ pub(crate) fn sniff_xml_encoding(head: &[u8]) -> Option<String> {
 mod cmd;
 use cmd::{
     cbeta as cmd_cbeta, gretil as cmd_gretil, muktabodha as cmd_muktabodha,
-    research as cmd_research, resolve as _, sarit as cmd_sarit, shinzen as cmd_shinzen,
+    research as cmd_research, sarit as cmd_sarit, shinzen as cmd_shinzen,
     shoku_shinzen as cmd_shoku_shinzen, tipitaka as cmd_tipitaka,
 };
 

@@ -410,7 +410,12 @@ pub fn sati_search(
         for idx in &indices {
             let vol_norm = norm_cjk(&idx.vol_title);
             for c in &idx.canvases {
-                let hay = format!("{} {} {}", vol_norm, norm_cjk(&c.work_title), norm_cjk(&c.raw_label));
+                let hay = format!(
+                    "{} {} {}",
+                    vol_norm,
+                    norm_cjk(&c.work_title),
+                    norm_cjk(&c.raw_label)
+                );
                 if hay.contains(&q_norm) {
                     matched_pages.push(c.clone());
                 }
@@ -611,9 +616,8 @@ pub fn sati_fetch(
         let p = page.ok_or_else(|| {
             anyhow::anyhow!("invalid argument: sati-fetch with --vol also requires --page <PAGE>")
         })?;
-        let vn = normalize_sati_vol(v).ok_or_else(|| {
-            anyhow::anyhow!("invalid argument: unknown SATi volume {:?}", v)
-        })?;
+        let vn = normalize_sati_vol(v)
+            .ok_or_else(|| anyhow::anyhow!("invalid argument: unknown SATi volume {:?}", v))?;
         (vn, p.to_string())
     };
 

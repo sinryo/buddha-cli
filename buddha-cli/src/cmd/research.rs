@@ -14,24 +14,22 @@ pub fn research_title_search(
 ) -> anyhow::Result<()> {
     let idx = load_or_build_research_index_cli();
     let filtered: Vec<buddha_core::IndexEntry>;
-    let slice: &[buddha_core::IndexEntry] = if let Some(col) = collection
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        filtered = idx
-            .iter()
-            .filter(|e| {
-                e.meta
-                    .as_ref()
-                    .and_then(|m| m.get("collection"))
-                    .is_some_and(|c| c.eq_ignore_ascii_case(col))
-            })
-            .cloned()
-            .collect();
-        &filtered
-    } else {
-        idx.as_slice()
-    };
+    let slice: &[buddha_core::IndexEntry] =
+        if let Some(col) = collection.map(str::trim).filter(|s| !s.is_empty()) {
+            filtered = idx
+                .iter()
+                .filter(|e| {
+                    e.meta
+                        .as_ref()
+                        .and_then(|m| m.get("collection"))
+                        .is_some_and(|c| c.eq_ignore_ascii_case(col))
+                })
+                .cloned()
+                .collect();
+            &filtered
+        } else {
+            idx.as_slice()
+        };
     let hits = super::super::best_match_gretil(slice, query, limit);
     super::common::print_title_search(&hits, json, super::common::TitleIdSource::EntryId, true)
 }

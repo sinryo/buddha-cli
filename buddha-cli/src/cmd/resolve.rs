@@ -142,6 +142,46 @@ fn resolve_work_candidates_shoku_shinzen(
     )
 }
 
+fn format_title_candidates(
+    source: &str,
+    hits: impl Iterator<Item = (f32, String, String, String)>,
+    min_score: f32,
+    prefer_source: Option<&str>,
+) -> Vec<(f32, serde_json::Value)> {
+    let mut out: Vec<(f32, serde_json::Value)> = Vec::new();
+    let bias = if prefer_source == Some(source) {
+        0.02
+    } else {
+        0.0
+    };
+    let tool_name = format!("{}_fetch", source);
+    for (score, raw_id, title, path) in hits {
+        if score < min_score {
+            continue;
+        }
+        let id = if source == "tipitaka" {
+            Path::new(&path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&raw_id)
+                .to_string()
+        } else {
+            raw_id
+        };
+        let v = json!({
+            "source": source,
+            "id": &id,
+            "title": &title,
+            "score": score,
+            "path": &path,
+            "fetch": {"tool": &tool_name, "args": {"id": &id}},
+            "resolvedBy": "title-index"
+        });
+        out.push((score + bias, v));
+    }
+    out
+}
+
 fn resolve_title_candidates(
     source: &str,
     entries: &[buddha_core::IndexEntry],
@@ -156,38 +196,58 @@ fn resolve_title_candidates(
     } else {
         best_match(entries, q, limit_per_source)
     };
-    let mut out: Vec<(f32, serde_json::Value)> = Vec::new();
-    let bias = if prefer_source == Some(source) {
-        0.02
-    } else {
-        0.0
-    };
-    let tool_name = format!("{}_fetch", source);
-    for h in hits {
-        if h.score < min_score {
-            continue;
-        }
-        let id = if source == "tipitaka" {
-            Path::new(&h.entry.path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&h.entry.id)
-                .to_string()
-        } else {
-            h.entry.id.clone()
-        };
-        let v = json!({
-            "source": source,
-            "id": &id,
-            "title": &h.entry.title,
-            "score": h.score,
-            "path": &h.entry.path,
-            "fetch": {"tool": &tool_name, "args": {"id": &id}},
-            "resolvedBy": "title-index"
-        });
-        out.push((h.score + bias, v));
+    format_title_candidates(
+        source,
+        hits.into_iter().map(|h| {
+            (
+                h.score,
+                h.entry.id.clone(),
+                h.entry.title.clone(),
+                h.entry.path.clone(),
+            )
+        }),
+        min_score,
+        prefer_source,
+    )
+}
+
+fn resolve_title_candidates_fast(
+    source: &str,
+    json_name: &str,
+    validator: buddha_core::fast_search::IndexValidator,
+    fallback_loader: fn() -> Vec<buddha_core::IndexEntry>,
+    q: &str,
+    limit_per_source: usize,
+    min_score: f32,
+    prefer_source: Option<&str>,
+    use_sanskrit: bool,
+) -> Vec<(f32, serde_json::Value)> {
+    let json_path = buddha_core::path_resolver::cache_dir().join(json_name);
+    if let Some(hits) = buddha_core::fast_search::search_index_bin_best_match(
+        &json_path,
+        q,
+        limit_per_source,
+        use_sanskrit,
+        validator,
+    ) {
+        return format_title_candidates(
+            source,
+            hits.into_iter()
+                .map(|(score, e)| (score, e.id, e.title, e.path)),
+            min_score,
+            prefer_source,
+        );
     }
-    out
+    let idx = fallback_loader();
+    resolve_title_candidates(
+        source,
+        &idx,
+        q,
+        limit_per_source,
+        min_score,
+        prefer_source,
+        use_sanskrit,
+    )
 }
 
 /// Resolve candidate for a curated common name; non-local Taishō works point to SAT.
@@ -502,13 +562,15 @@ pub(crate) fn resolve(
         let do_shoku_shinzen = sources.iter().any(|s| s == "shoku_shinzen");
         let do_research = sources.iter().any(|s| s == "research");
 
+        use buddha_core::fast_search::IndexValidator;
         std::thread::scope(|scope| {
             let h_cbeta = if do_cbeta {
                 Some(scope.spawn(|| {
-                    let idx = load_or_build_cbeta_index_cli();
-                    resolve_title_candidates(
+                    resolve_title_candidates_fast(
                         "cbeta",
-                        &idx,
+                        "cbeta-index.json",
+                        IndexValidator::Basic,
+                        load_or_build_cbeta_index_cli,
                         q,
                         limit_per_source,
                         min_score,
@@ -521,10 +583,11 @@ pub(crate) fn resolve(
             };
             let h_tipitaka = if do_tipitaka {
                 Some(scope.spawn(|| {
-                    let idx = load_or_build_tipitaka_index_cli();
-                    resolve_title_candidates(
+                    resolve_title_candidates_fast(
                         "tipitaka",
-                        &idx,
+                        "tipitaka-index.json",
+                        IndexValidator::Tipitaka,
+                        load_or_build_tipitaka_index_cli,
                         q,
                         limit_per_source,
                         min_score,
@@ -537,10 +600,11 @@ pub(crate) fn resolve(
             };
             let h_gretil = if do_gretil {
                 Some(scope.spawn(|| {
-                    let idx = load_or_build_gretil_index_cli();
-                    resolve_title_candidates(
+                    resolve_title_candidates_fast(
                         "gretil",
-                        &idx,
+                        "gretil-index.json",
+                        IndexValidator::Basic,
+                        load_or_build_gretil_index_cli,
                         q,
                         limit_per_source,
                         min_score,
@@ -553,10 +617,11 @@ pub(crate) fn resolve(
             };
             let h_sarit = if do_sarit {
                 Some(scope.spawn(|| {
-                    let idx = load_or_build_sarit_index_cli();
-                    resolve_title_candidates(
+                    resolve_title_candidates_fast(
                         "sarit",
-                        &idx,
+                        "sarit-index.json",
+                        IndexValidator::Basic,
+                        load_or_build_sarit_index_cli,
                         q,
                         limit_per_source,
                         min_score,
@@ -569,10 +634,11 @@ pub(crate) fn resolve(
             };
             let h_muktabodha = if do_muktabodha {
                 Some(scope.spawn(|| {
-                    let idx = load_or_build_muktabodha_index_cli();
-                    resolve_title_candidates(
+                    resolve_title_candidates_fast(
                         "muktabodha",
-                        &idx,
+                        "muktabodha-index.json",
+                        IndexValidator::Basic,
+                        load_or_build_muktabodha_index_cli,
                         q,
                         limit_per_source,
                         min_score,
@@ -585,16 +651,21 @@ pub(crate) fn resolve(
             };
             let h_shinzen = if do_shinzen {
                 Some(scope.spawn(|| {
-                    let idx = load_or_build_shinzen_index_cli();
-                    let mut c = resolve_title_candidates(
-                        "shinzen",
-                        &idx,
-                        q,
-                        limit_per_source,
-                        min_score,
-                        prefer_source,
-                        false,
-                    );
+                    let mut c = if buddha_core::path_resolver::shinzen_library_available() {
+                        resolve_title_candidates_fast(
+                            "shinzen",
+                            "shinzen-index.json",
+                            IndexValidator::Shinzen,
+                            load_or_build_shinzen_index_cli,
+                            q,
+                            limit_per_source,
+                            min_score,
+                            prefer_source,
+                            false,
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     // 作品カタログ候補はページ index 候補より上に出す（+0.05）。
                     // Mirror of buddha-mcp server.rs.
                     for (s, v) in resolve_work_candidates_shinzen(
@@ -612,16 +683,21 @@ pub(crate) fn resolve(
             };
             let h_shoku_shinzen = if do_shoku_shinzen {
                 Some(scope.spawn(|| {
-                    let idx = load_or_build_shoku_shinzen_index_cli();
-                    let mut c = resolve_title_candidates(
-                        "shoku_shinzen",
-                        &idx,
-                        q,
-                        limit_per_source,
-                        min_score,
-                        prefer_source,
-                        false,
-                    );
+                    let mut c = if buddha_core::path_resolver::shoku_shinzen_library_available() {
+                        resolve_title_candidates_fast(
+                            "shoku_shinzen",
+                            "shoku-shinzen-index.json",
+                            IndexValidator::ShokuShinzen,
+                            load_or_build_shoku_shinzen_index_cli,
+                            q,
+                            limit_per_source,
+                            min_score,
+                            prefer_source,
+                            false,
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     for (score, value) in resolve_work_candidates_shoku_shinzen(
                         q,
                         limit_per_source,
@@ -635,12 +711,14 @@ pub(crate) fn resolve(
             } else {
                 None
             };
-            let h_research = if do_research && buddha_core::path_resolver::research_root().is_dir() {
+            let h_research = if do_research && buddha_core::path_resolver::research_root().is_dir()
+            {
                 Some(scope.spawn(|| {
-                    let idx = load_or_build_research_index_cli();
-                    resolve_title_candidates(
+                    resolve_title_candidates_fast(
                         "research",
-                        &idx,
+                        "research-index.json",
+                        IndexValidator::Research,
+                        load_or_build_research_index_cli,
                         q,
                         limit_per_source,
                         min_score,
