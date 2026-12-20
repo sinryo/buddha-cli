@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-21
+
+### Added
+- Local `RESEARCH` archive support (`buddha research-index`, `buddha research-search [--collection <name>]`, `buddha research-title-search`, `buddha research-fetch`, unified `fetch RS:...`, and MCP `source: "research"`).
+- Taishō Iconography (SATi, Vols. 1–12 + supplements) support via `buddha sati-search` (`--vol`, `--toc`) and `buddha sati-fetch --download` (IIIF page images).
+- `scripts/fetch-research-yoga.py` and `scripts/install.sh` integration to automatically download and index curated open-access Yoga / Vedānta / Advaita corpora (`JOYS` — *Journal of Yoga Studies*, `ADVAITA_SHARADA` — Sringeri Śaṅkara Granthāvali & commentaries, `WISDOMLIB_YOGA`, and `ARCHIVE_YOGA` from Internet Archive) under `$BUDDHA_DIR/RESEARCH` (opt out via `--skip-research`).
+- `sat-fetch --find` for fast in-fascicle offset lookup on SAT Taishō vols. 56–84, plus improved SHINZEN / SHOKU_SHINZEN image path resolution (`# image:`) and Jozen prev/next page navigation hints.
+
+### Changed
+- Version bumped: `buddha-core` 0.8.0, `buddha` 0.8.0, `buddha-mcp` 0.8.0.
+
 ## [0.7.0] - 2026-11-12
 
 ### Fixed

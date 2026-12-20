@@ -14,10 +14,12 @@
 | Tipitaka / ローマ字パーリ聖典 | 初期化後ローカル | `DN1` などのニカーヤID、タイトル検索、正規表現検索 |
 | GRETIL / 梵文 TEI | install/init 後ローカル | タイトル検索、正規表現検索、TEI 取得 |
 | SARIT / TEI P5 | install/init 後ローカル | タイトル検索、正規表現検索、TEI 取得 |
-| MUKTABODHA / 梵文ライブラリ | `$BUDDHA_DIR/MUKTABODHA` 配下のローカルファイル | タイトル検索、正規表現検索、text/XML 取得 |
+| MUKTABODHA / 梵文ライブラリ | install/init 後ローカル（`$BUDDHA_DIR/MUKTABODHA`） | タイトル検索、正規表現検索、text/XML 取得 |
+| RESEARCH / ローカル研究・ヨーガ/ヴェーダーンタ OA アーカイブ | install/init 後ローカル（`$BUDDHA_DIR/RESEARCH`） | コレクション別検索（`research-search --collection`）、`RS:...` 取得（`JOYS`, `ADVAITA_SHARADA`, `WISDOMLIB_YOGA`, `ARCHIVE_YOGA`、および任意の仏教学OAコレクション `OEAW`/`WSTB`/`BDK`/`84000`/`JGB`/`RET` 等） |
 | SHINZEN / 真言宗全書 TEI | `$BUDDHA_DIR/SHINZEN/kunten_tei_xml` 配下のローカルファイル | ページタイトル検索、行対応の正規表現検索、TEI/plain 取得 |
 | SHOKU_SHINZEN / 続真言宗全書 TEI | `$BUDDHA_DIR/SHOKU_SHINZEN/kunten_tei_xml` 配下のローカルファイル | 作品カタログ、頁検索、校訂適用済み plain 取得 |
-| SAT 大蔵経DB | オンライン、キャッシュあり | 検索、詳細取得、pipeline |
+| SAT 大蔵経DB | オンライン、キャッシュあり | 検索、詳細取得（`--find` 対応）、pipeline |
+| SATi 大正蔵図像部（全12巻＋別紙） | オンライン、キャッシュあり | `sati-search`（`--vol`, `--toc`）、`sati-fetch --download`（IIIF 頁画像） |
 | 浄土宗全書 | オンライン、キャッシュあり | 検索、`lineno` によるページ取得 |
 | チベット語コーパス | オンライン、キャッシュあり | BUDA/BDRC と Adarshah の全文検索 |
 
@@ -46,7 +48,7 @@ cargo build --release -p buddha
 scripts/install.sh --prefix "$HOME/.buddha" --write-path
 ```
 
-インストーラーは `$BUDDHA_DIR/bin` にバイナリを配置し、`buddha-mcp` と旧 `daizo*` alias を作成し、対応するローカルコーパスの取得/更新とインデックス再構築を行います。
+インストーラーは `$BUDDHA_DIR/bin` にバイナリを配置し、`buddha-mcp` と旧 `daizo*` alias を作成し、対応するローカルコーパス（GRETIL・SARIT・MUKTABODHA、および `scripts/fetch-research-yoga.py` によるオープンアクセス研究資料：*Journal of Yoga Studies*、Advaita Sharada、Wisdom Library 厳選書目、Internet Archive 厳選古典）の取得/更新とインデックス再構築（`index-rebuild --source all` と `research-index`）を行います。研究資料の自動取得を省く場合は `scripts/install.sh --skip-research` を指定してください。
 
 ## MCP 設定
 
@@ -306,6 +308,11 @@ $BUDDHA_DIR/
   GRETIL/
   SARIT-corpus/
   MUKTABODHA/
+  RESEARCH/
+    JOYS/
+    ADVAITA_SHARADA/
+    WISDOMLIB_YOGA/
+    ARCHIVE_YOGA/
   SHINZEN/kunten_tei_xml/
   SHOKU_SHINZEN/kunten_tei_xml/
 ```
@@ -382,10 +389,10 @@ golden 出力には CLI version も含まれるため、release bump では `tas
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # commit、branch push、v0.7.0 tag、tag push、GitHub Release を作成
-scripts/release.sh 0.7.0 --push --tag --release --auto-notes
+scripts/release.sh 0.8.0 --push --tag --release --auto-notes
 
 # GitHub generated notes ではなく CHANGELOG を release notes に使う
-scripts/release.sh 0.7.0 --push --tag --release
+scripts/release.sh 0.8.0 --push --tag --release
 ```
 
 注意: `scripts/release.sh` は `git add -A` して commit します。無関係な変更があると巻き込むため、実行前に worktree を必ず確認してください。

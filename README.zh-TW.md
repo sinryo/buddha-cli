@@ -14,10 +14,12 @@
 | Tipitaka / 羅馬化巴利聖典 | 初始化後本機 | `DN1` 等尼柯耶 ID、標題搜尋、正規表示式全文搜尋 |
 | GRETIL / 梵文 TEI | install/init 後本機 | 標題搜尋、正規表示式全文搜尋、TEI 擷取 |
 | SARIT / TEI P5 | install/init 後本機 | 標題搜尋、正規表示式全文搜尋、TEI 擷取 |
-| MUKTABODHA / 梵文資料庫 | `$BUDDHA_DIR/MUKTABODHA` 下的本機檔案 | 標題搜尋、正規表示式全文搜尋、text/XML 擷取 |
+| MUKTABODHA / 梵文資料庫 | install/init 後本機（`$BUDDHA_DIR/MUKTABODHA`） | 標題搜尋、正規表示式全文搜尋、text/XML 擷取 |
+| RESEARCH / 本機研究與瑜珈・吠檀多 OA 檔案庫 | install/init 後本機（`$BUDDHA_DIR/RESEARCH`） | 依典藏集合搜尋（`research-search --collection`）、`RS:...` 擷取（`JOYS`, `ADVAITA_SHARADA`, `WISDOMLIB_YOGA`, `ARCHIVE_YOGA` 等） |
 | SHINZEN / 真言宗全書 TEI | `$BUDDHA_DIR/SHINZEN/kunten_tei_xml` 下的本機檔案 | 頁面標題搜尋、行對應正規表示式全文搜尋、TEI/純文字擷取 |
 | SHOKU_SHINZEN / 続真言宗全書 TEI | `$BUDDHA_DIR/SHOKU_SHINZEN/kunten_tei_xml` 下的本機檔案 | 作品目錄、頁面搜尋、套用校訂的純文字擷取 |
-| SAT 大藏經資料庫 | 線上，含快取 | 搜尋、詳細擷取、pipeline |
+| SAT 大藏經資料庫 | 線上，含快取 | 搜尋、詳細擷取（支援 `--find`）、pipeline |
+| SATi 大正藏圖像部（全 12 卷） | 線上，含快取 | `sati-search`（`--vol`, `--toc`）、`sati-fetch --download`（IIIF 頁影像） |
 | 浄土宗全書 | 線上，含快取 | 搜尋、以 `lineno` 擷取頁面 |
 | 藏文語料 | 線上，含快取 | BUDA/BDRC 與 Adarshah 全文搜尋 |
 
@@ -46,7 +48,7 @@ cargo build --release -p buddha
 scripts/install.sh --prefix "$HOME/.buddha" --write-path
 ```
 
-安裝器會把二進位放在 `$BUDDHA_DIR/bin`，建立 `buddha-mcp` 與舊 `daizo*` alias，下載或更新可支援的本機語料，並重建索引。
+安裝器會把二進位放在 `$BUDDHA_DIR/bin`，建立 `buddha-mcp` 與舊 `daizo*` alias，下載或更新本機語料（GRETIL、SARIT、MUKTABODHA，以及透過 `scripts/fetch-research-yoga.py` 下載的開放取用瑜珈／吠檀多研究資料：*Journal of Yoga Studies*、Advaita Sharada、Wisdom Library 精選典籍、Internet Archive 精選古籍），並重建索引（`index-rebuild --source all` 與 `research-index`）。若要跳過研究資料自動下載，可傳入 `--skip-research`。
 
 ## MCP 設定
 
@@ -306,6 +308,11 @@ $BUDDHA_DIR/
   GRETIL/
   SARIT-corpus/
   MUKTABODHA/
+  RESEARCH/
+    JOYS/
+    ADVAITA_SHARADA/
+    WISDOMLIB_YOGA/
+    ARCHIVE_YOGA/
   SHINZEN/kunten_tei_xml/
   SHOKU_SHINZEN/kunten_tei_xml/
 ```
@@ -382,10 +389,10 @@ golden 輸出包含 CLI version，因此 release bump 時 `tasks/golden/*/versio
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # 建立 commit、push branch、建立 v0.7.0 tag、push tag、建立 GitHub Release
-scripts/release.sh 0.7.0 --push --tag --release --auto-notes
+scripts/release.sh 0.8.0 --push --tag --release --auto-notes
 
 # 使用 CHANGELOG 而非 GitHub generated notes
-scripts/release.sh 0.7.0 --push --tag --release
+scripts/release.sh 0.8.0 --push --tag --release
 ```
 
 注意：`scripts/release.sh` 會執行 `git add -A` 並 commit。若工作區有無關變更，會被一起納入；執行前請務必檢查 worktree。

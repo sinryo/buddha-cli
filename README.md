@@ -14,10 +14,12 @@ Languages: English | [日本語](README.ja.md) | [繁體中文](README.zh-TW.md)
 | Tipitaka / romanized Pali | local after init | Nikaya IDs such as `DN1`, title search, regex search |
 | GRETIL / Sanskrit TEI | local after install/init | title search, regex search, TEI fetch |
 | SARIT / TEI P5 | local after install/init | title search, regex search, TEI fetch |
-| MUKTABODHA / Sanskrit library | local files under `$BUDDHA_DIR/MUKTABODHA` | title search, regex search, text/XML fetch |
+| MUKTABODHA / Sanskrit library | local after install/init (`$BUDDHA_DIR/MUKTABODHA`) | title search, regex search, text/XML fetch |
+| RESEARCH / local OA research & Yoga/Vedanta archives | local after install/init (`$BUDDHA_DIR/RESEARCH`) | collection-filtered search (`research-search`), `RS:...` fetch (`JOYS`, `ADVAITA_SHARADA`, `WISDOMLIB_YOGA`, `ARCHIVE_YOGA`, plus optional Buddhist OA archives such as `OEAW`/`WSTB`/`BDK`/`84000`/`JGB`/`RET`) |
 | SHINZEN / 真言宗全書 TEI | local files under `$BUDDHA_DIR/SHINZEN/kunten_tei_xml` | page title search, line-aware regex search, TEI/plain fetch |
 | SHOKU_SHINZEN / 続真言宗全書 TEI | local files under `$BUDDHA_DIR/SHOKU_SHINZEN/kunten_tei_xml` | work catalog, page search, corrected plain-text fetch |
-| SAT Daizokyo database | online, cached | search, detail fetch, pipeline |
+| SAT Daizokyo database | online, cached | search, detail fetch (`--find`), pipeline |
+| SATi Taisho Iconography (Vols. 1–12) | online, cached | `sati-search` (`--vol`, `--toc`), `sati-fetch --download` (IIIF page images) |
 | Jodo Shu Zensho | online, cached | search, page fetch by `lineno` |
 | Tibetan corpora | online, cached | BUDA/BDRC and Adarshah full-text search |
 
@@ -46,7 +48,7 @@ cargo build --release -p buddha
 scripts/install.sh --prefix "$HOME/.buddha" --write-path
 ```
 
-The installer places binaries in `$BUDDHA_DIR/bin`, creates `buddha-mcp` plus legacy `daizo*` aliases, downloads or updates local corpora where supported, and rebuilds indexes.
+The installer places binaries in `$BUDDHA_DIR/bin`, creates `buddha-mcp` plus legacy `daizo*` aliases, downloads or updates local corpora (GRETIL, SARIT, MUKTABODHA, and curated open-access Yoga/Vedanta corpora: *Journal of Yoga Studies*, Advaita Sharada, Wisdom Library, and Internet Archive via `scripts/fetch-research-yoga.py`), and rebuilds indexes (`index-rebuild --source all` and `research-index`). Pass `--skip-research` to `scripts/install.sh` to skip the open-access research downloads.
 
 ## MCP Setup
 
@@ -306,6 +308,11 @@ $BUDDHA_DIR/
   GRETIL/
   SARIT-corpus/
   MUKTABODHA/
+  RESEARCH/
+    JOYS/
+    ADVAITA_SHARADA/
+    WISDOMLIB_YOGA/
+    ARCHIVE_YOGA/
   SHINZEN/kunten_tei_xml/
   SHOKU_SHINZEN/kunten_tei_xml/
 ```
@@ -382,10 +389,10 @@ Release helper:
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # Create commit, push branch, create v0.7.0 tag, push tag, create GitHub Release with generated notes
-scripts/release.sh 0.7.0 --push --tag --release --auto-notes
+scripts/release.sh 0.8.0 --push --tag --release --auto-notes
 
 # Use CHANGELOG notes instead of GitHub generated notes
-scripts/release.sh 0.7.0 --push --tag --release
+scripts/release.sh 0.8.0 --push --tag --release
 ```
 
 Important: `scripts/release.sh` runs `git add -A` and commits. Review the working tree before using it, especially when unrelated changes are present.
