@@ -18,6 +18,8 @@
 | RESEARCH / 本機研究與瑜珈・吠檀多 OA 檔案庫 | install/init 後本機（`$BUDDHA_DIR/RESEARCH`） | 依典藏集合搜尋（`research-search --collection`）、`RS:...` 擷取（`JOYS`, `ADVAITA_SHARADA`, `WISDOMLIB_YOGA`, `ARCHIVE_YOGA` 等） |
 | SHINZEN / 真言宗全書 TEI | `$BUDDHA_DIR/SHINZEN/kunten_tei_xml` 下的本機檔案 | 頁面標題搜尋、行對應正規表示式全文搜尋、TEI/純文字擷取 |
 | SHOKU_SHINZEN / 続真言宗全書 TEI | `$BUDDHA_DIR/SHOKU_SHINZEN/kunten_tei_xml` 下的本機檔案 | 作品目錄、頁面搜尋、套用校訂的純文字擷取 |
+| KOBO_ZENSHU / 弘法大師全集（増補三版） TEI | `$BUDDHA_DIR/KOBO_ZENSHU/kunten_tei_xml` 下的本機檔案 | 同 SHINZEN |
+| TEIHON_KOBO_ZENSHU / 定本弘法大師全集 TEI | `$BUDDHA_DIR/TEIHON_KOBO_ZENSHU/kunten_tei_xml` 下的本機檔案 | 同 SHINZEN |
 | SAT 大藏經資料庫 | 線上，含快取 | 搜尋、詳細擷取（支援 `--find`）、pipeline |
 | SATi 大正藏圖像部（全 12 卷） | 線上，含快取 | `sati-search`（`--vol`, `--toc`）、`sati-fetch --download`（IIIF 頁影像） |
 | 浄土宗全書 | 線上，含快取 | 搜尋、以 `lineno` 擷取頁面 |
@@ -82,18 +84,18 @@ unified MCP tools 預設啟用（以 `BUDDHA_UNIFIED_TOOLS=0` 停用）。
 
 | 工具 | 用途 |
 |------|------|
-| `search` | 全文搜尋。省略 `source` 或傳入 `"local"` 時，依查詢詞的文字種類搜尋已安裝的本機語料庫；`source: "all"` 則搜尋所有已安裝的本機語料庫。也可指定單一語料庫（`cbeta`、`tipitaka`、`gretil`、`sarit`、`muktabodha`、`shinzen`、`shoku_shinzen`）或線上的 `sat` / `jozen`。以 `offset` 翻到後續的相符檔案；`loose: true` 忽略拉丁字母的變音符號與大小寫 |
+| `search` | 全文搜尋。省略 `source` 或傳入 `"local"` 時，依查詢詞的文字種類搜尋已安裝的本機語料庫；`source: "all"` 則搜尋所有已安裝的本機語料庫。也可指定單一語料庫（`cbeta`、`tipitaka`、`gretil`、`sarit`、`muktabodha`、`shinzen`、`shoku_shinzen`、`kobo_zenshu`、`teihon_kobo_zenshu`）或線上的 `sat` / `jozen`。以 `offset` 翻到後續的相符檔案；`loose: true` 忽略拉丁字母的變音符號與大小寫 |
 | `fetch` | 以 `id` 擷取文本（可搭配 `lb`、`lineNumber`、字元範圍等）；或以 `ids` 一次擷取最多 10 個本機 ID，每個 ID 可附 `ID@lb` / `ID:行號` 位置（預設每筆最多 2000 字） |
 | `verify` | 以校訂後的本機文本核對引文，回傳 `exact` / `variant` / `partial` / `not_found`、位置與出處 |
-| `work_catalog` | 在 `shinzen` / `shoku_shinzen` 依書名或作者尋找作品，回傳 `SZW` / `SKZW` 與可執行的下一步 |
+| `work_catalog` | 在 `shinzen` / `shoku_shinzen` / `kobo_zenshu` / `teihon_kobo_zenshu` 依書名或作者尋找作品，回傳 `SZW` / `SKZW` / `KDZW` / `KDTW` 與可執行的下一步 |
 | `title_search` | 本機 indexed corpus 的標題搜尋 |
-| `pipeline` | `cbeta`、`gretil`、`sarit`、`muktabodha`、`shinzen`、`shoku_shinzen`、`sat` 的搜尋與可選的自動擷取；一般擷取請用 `search` → 回傳的 `nextAction` |
+| `pipeline` | `cbeta`、`gretil`、`sarit`、`muktabodha`、`shinzen`、`shoku_shinzen`、`kobo_zenshu`、`teihon_kobo_zenshu`、`sat` 的搜尋與可選的自動擷取；一般擷取請用 `search` → 回傳的 `nextAction` |
 | `resolve` | 將經名、別名或 ID 對應到候選 ID 與下一步 fetch 呼叫 |
 | `tibetan_search` | 藏文線上全文搜尋；保留為獨立工具 |
 
 結果中的可讀文字（擷取的本文或搜尋結果清單）同時放在 `content` 與 `structuredContent.text`，讓只把 `structuredContent` 交給模型的客戶端也讀得到。`structuredContent` 另含狀態、分頁位置、出處、錯誤與可執行的 `nextActions`。若想縮小回應，設定 `BUDDHA_MCP_STRUCTURED_TEXT=0` 即可省略 `structuredContent.text`。
 
-跨語料庫的 `search` 依文字種類選擇語料庫：漢字與假名的查詢搜尋 CBETA、SHINZEN、SHOKU_SHINZEN；拉丁字母的查詢（不論有無變音符號）搜尋 Tipitaka、GRETIL、SARIT、MUKTABODHA；兩者混合則全部搜尋。每個語料庫回報相符檔案總數，並在整體 `maxResults` 範圍內列出前幾筆命中。未安裝的語料庫標為 `skipped`；SAT、浄土宗全書與藏文搜尋不會直接執行，而是列為下一步。
+跨語料庫的 `search` 依文字種類選擇語料庫：漢字與假名的查詢搜尋 CBETA、SHINZEN、SHOKU_SHINZEN、KOBO_ZENSHU、TEIHON_KOBO_ZENSHU；拉丁字母的查詢（不論有無變音符號）搜尋 Tipitaka、GRETIL、SARIT、MUKTABODHA；兩者混合則全部搜尋。每個語料庫回報相符檔案總數，並在整體 `maxResults` 範圍內列出前幾筆命中。未安裝的語料庫標為 `skipped`；SAT、浄土宗全書與藏文搜尋不會直接執行，而是列為下一步。
 
 `verify` 讀取與 `fetch` 相同的校訂後文本，略過標點與訓點等讀法標記，把引文當作片語比對。`variant` 會列出不同的字組（例如 応/應）。若指定的 `lb` / `lineNumber` 處沒有這段引文，結果會帶 `locationMismatch: true` 與實際位置。最長相符部分至少 2 字且達引文一半時為 `partial`，並回傳該部分；未達此標準則為 `not_found`，附上搜尋建議。只能核對本機語料庫。
 
@@ -107,7 +109,7 @@ CBETA 的 CLI fetch 與 unified MCP fetch 預設回傳去除 TEI header 與目�
 
 `buddha doctor --json` 會以機器可讀 JSON 回傳已安裝的執行檔，以及所有本機語料庫的路徑；每一項都有明確的 `available` 布林值。`doctor` 也會警告名稱重複的目錄、舊備份、失效連結、指向不存在路徑的索引與舊格式記錄檔，但不會刪除任何檔案。
 
-本機的搜尋、擷取與建立索引都不會自動下載語料庫。可支援的語料庫請用 `buddha init` 或安裝器取得；SHINZEN 與 SHOKU_SHINZEN 需另行準備本機資料。`buddha update --yes` 會安裝到 `$BUDDHA_DIR/bin`，並用該執行檔重建索引。
+本機的搜尋、擷取與建立索引都不會自動下載語料庫。可支援的語料庫請用 `buddha init` 或安裝器取得；SHINZEN、SHOKU_SHINZEN、KOBO_ZENSHU 與 TEIHON_KOBO_ZENSHU 需另行準備本機資料。`buddha update --yes` 會安裝到 `$BUDDHA_DIR/bin`，並用該執行檔重建索引。
 
 不知道一段文字在哪個語料庫時，一次搜尋所有已安裝的語料庫。省略 `--source` 或使用 `--source local` 時，依查詢詞的文字種類選擇語料庫；`--source all` 則全部搜尋。`--source` 也可指定單一語料庫，或線上的 `sat` / `jozen`（可用值見 `buddha search --help`）：
 
@@ -163,7 +165,7 @@ buddha muktabodha-fetch --id "<file-stem>" --max-chars 4000 --json
 0749c27 意云何？是諸恒河沙寧為多不？」須菩提言：「甚
 ```
 
-指定行號擷取時，預設回傳前 2 行、後 5 行（可用 `--context-before`、`--context-after` 調整）。第二個指令一次擷取最多 10 個 ID，每個 ID 可附 `ID@lb` 或 `ID:行號`，每筆最多回傳 `--max-chars`（預設 2000 字）。像 `T9999` 這樣不存在的 ID 只會讓該筆成為錯誤，其他 ID 照常回傳。`buddha fetch` 依 ID 前綴選擇語料庫（`T…`/`X…` → CBETA，`DN…`/`MN…` → Tipitaka，`SZ…` → SHINZEN，`SKZ…` → SHOKU_SHINZEN）；沒有前綴的檔名會在已安裝的語料庫中尋找，出現在多個語料庫時請以 `--source` 指定，只有題名時請用 `resolve`。選項可用 `buddha fetch --help` 與 `buddha schema --command fetch --json` 查看。
+指定行號擷取時，預設回傳前 2 行、後 5 行（可用 `--context-before`、`--context-after` 調整）。第二個指令一次擷取最多 10 個 ID，每個 ID 可附 `ID@lb` 或 `ID:行號`，每筆最多回傳 `--max-chars`（預設 2000 字）。像 `T9999` 這樣不存在的 ID 只會讓該筆成為錯誤，其他 ID 照常回傳。`buddha fetch` 依 ID 前綴選擇語料庫（`T…`/`X…` → CBETA，`DN…`/`MN…` → Tipitaka，`SZ…` → SHINZEN，`SKZ…` → SHOKU_SHINZEN，`KDZ…` → KOBO_ZENSHU，`KDT…` → TEIHON_KOBO_ZENSHU）；沒有前綴的檔名會在已安裝的語料庫中尋找，出現在多個語料庫時請以 `--source` 指定，只有題名時請用 `resolve`。選項可用 `buddha fetch --help` 與 `buddha schema --command fetch --json` 查看。
 
 只有題名或別名時尋找 ID：
 
@@ -214,23 +216,14 @@ buddha shoku-shinzen-fetch --id SKZW0001 --max-chars 2000 --json
 
 `--offset N`（MCP 為 `offset`，別名 `offs`）會依固定順序略過前 N 個相符檔案。本機搜尋與 pipeline 會回傳 `totalFilesMatched`；還有後續時，另回傳 `nextOffset` 與下一步搜尋動作。使用 `--text` 時第一行會是 `6–10 of 2688 matching files shown; next: --offset 10` 這類格式。offset 等於或超過總數時，回傳附警告的空頁。
 
-一般查詢詞會跨換行與標記以片語比對；在 CBETA、SHINZEN、SHOKU_SHINZEN 中，`A|B` 形式也一樣。其他含正規表示式符號的查詢以正規表示式執行，只在單行內相符；回應的 `_meta.queryMode`（`phrase`、`regex`、`loose`）可分辨模式，使用正規表示式時會附上不跨行的警告。Tipitaka、GRETIL、SARIT、MUKTABODHA 的搜尋把 NFC 與 NFD、`ṃ` 與 `ṁ` 視為相同；加上 `--loose`（`gretil-pipeline` 也支援，MCP 為 `loose: true`）會再忽略變音符號與大小寫，並接受 Harvard-Kyoto 轉寫，例如 `dharmakaya` 可找到 `dharmakāya`。`--loose` 不能與正規表示式並用；純 ASCII 查詢 0 筆時，會建議改用 `--loose` 重新搜尋。
+一般查詢詞會跨換行與標記以片語比對；在 CBETA 與四種活字叢書（SHINZEN、SHOKU_SHINZEN、KOBO_ZENSHU、TEIHON_KOBO_ZENSHU）中，`A|B` 形式也一樣。其他含正規表示式符號的查詢以正規表示式執行，只在單行內相符；回應的 `_meta.queryMode`（`phrase`、`regex`、`loose`）可分辨模式，使用正規表示式時會附上不跨行的警告。Tipitaka、GRETIL、SARIT、MUKTABODHA 的搜尋把 NFC 與 NFD、`ṃ` 與 `ṁ` 視為相同；加上 `--loose`（`gretil-pipeline` 也支援，MCP 為 `loose: true`）會再忽略變音符號與大小寫，並接受 Harvard-Kyoto 轉寫，例如 `dharmakaya` 可找到 `dharmakāya`。`--loose` 不能與正規表示式並用；純 ASCII 查詢 0 筆時，會建議改用 `--loose` 重新搜尋。
 
-以 `shinzen-work-catalog` 回傳的 `SZW` 作品 ID 直接 fetch，會自動解析到該作品的第一頁（`_meta.resolvedFromWork`）。SHINZEN 的 JSON 回應會在搜尋命中與 fetch 結果中附上盡力推定的 `biblio` metadata；書名與作者不是取自 TEI header，而是依 CiNii、佛學數位圖書館等公開目錄，以及本機總目次影像、卷首題、柱題、跋語推定。fetch 結果也包含依預先產生的 `shinzen-work-catalog.json` 而來的 `work` metadata，以及可直接引用的 `_meta.preferredCitation`（例如 頼瑜『即身成佛義顯得鈔』、真言宗全書 第13巻 047頁）。是否採用產生的 `citation`，請以 `confidence` 判斷。目錄 entry 的值為 `medium`、`range-only` 或 `metadata-only`；`metadata-only` 表示書名與作者已確認、可以引用，但頁面範圍尚未解析，此時請改用 SHINZEN 內的全文搜尋，而不是以作品 ID fetch。未能解析的命中保留頁面層級的引用，並附上警告。
+四種活字叢書（真言宗全書、続真言宗全書、弘法大師全集增補三版、定本弘法大師全集）採用相同的檔案配置與相同的指令（`shinzen-*`、`shoku-shinzen-*`、`kobo-zenshu-*`、`teihon-kobo-zenshu-*`）：
 
-真言宗全書的 work catalog 優先使用隨附、以公開目錄為本的 TSV。若需輔助 OCR 總目次影像，請使用本機的 `ndlkotenocr-rs`，而非 Tesseract：
+- `kunten_tei_xml/volume_VV_page_PPP.xml` 各存放一張頁面影像的內文。`PPP` 是影像編號，也用於頁面 ID（`SZ27p0021` 為第 27 卷影像 21），並非印刷頁碼。
+- `catalog/works.tsv` 列出作品的書名、作者、起訖影像編號、舊 ID 與附註；`catalog/pages.tsv` 為每張影像對應印刷頁碼、作品（作品從頁面中途開始時寫作 `ID@行號`）與卷次。兩者皆直接讀取，修改後即會重新載入，不必重建目錄索引。
 
-```bash
-scripts/ocr-shinzen-somokuji.sh
-buddha shinzen-work-catalog-index
-```
-
-改善頁面範圍或書目資料後，更新預先產生的作品摘要：
-
-```bash
-scripts/build-shinzen-work-summaries.py
-buddha shinzen-work-catalog-index
-```
+書名與引用只取自這兩份表格，不從內文字詞推定。`_meta.preferredCitation` 使用印刷頁碼（例如 `玄靜『水尾灌頂式』、真言宗全書 第27巻 19頁`），影像編號與印刷頁碼則分別以 `imageNumber`、`printedPage` 回傳。目錄中沒有對應作品的頁面顯示為 `書名未確定`，沒有頁碼的頁面顯示為 `画像NNN（頁付けなし）`。以作品 ID 執行 fetch 會開啟該作品的第一頁（`_meta.resolvedFromWork`），舊的作品 ID 仍可使用。內文為 OCR 結果，引用前請對照頁面影像（`_meta.imagePath`）。
 
 線上來源：
 
@@ -284,6 +277,8 @@ buddha version
 | SARIT | `asvaghosa-buddhacarita` |
 | SHINZEN | `SZ09p0243`（頁面）、`SZW0001`（作品；開啟第一頁） |
 | SHOKU_SHINZEN | `SKZ02p0128`（頁面）、`SKZW0001`（作品） |
+| KOBO_ZENSHU | `KDZ01p0512`（頁面）、`KDZW0016`（作品） |
+| TEIHON_KOBO_ZENSHU | `KDT03p0021`（頁面）、`KDTW0015`（作品） |
 | 浄土宗全書 | `J01_0200B19` 形式的 `lineno` |
 
 > 註記：僅有帶 `sa_` 前綴的 GRETIL id 能可靠地自動判定。GRETIL/SARIT/MUKTABODHA 的裸檔名 stem（例如 `saddharmapuNDarIka`、`asvaghosa-buddhacarita`）在省略 `source` 時會自動探測本機語料庫來解析；若需可靠性請明確指定 `source`。
@@ -341,6 +336,8 @@ $BUDDHA_DIR/
     ARCHIVE_YOGA/
   SHINZEN/kunten_tei_xml/
   SHOKU_SHINZEN/kunten_tei_xml/
+  KOBO_ZENSHU/kunten_tei_xml/
+  TEIHON_KOBO_ZENSHU/kunten_tei_xml/
 ```
 
 常用環境變數：
@@ -362,7 +359,7 @@ $BUDDHA_DIR/
 | `BUDDHA_MCP_AUTO_FILES` | 自動擷取的預設檔案數 |
 | `BUDDHA_MCP_AUTO_MATCHES` | 自動擷取的預設 match 數 |
 | `BUDDHA_MCP_INLINE_MAX_CHARS` | MCP inline text 上限；超過時退避到 `cache/mcp-spill/`。`0` 可停用 |
-| `BUDDHA_SHINZEN_DIR`, `BUDDHA_SHOKU_SHINZEN_DIR` | 使用 `$BUDDHA_DIR` 以外的 SHINZEN / SHOKU_SHINZEN 資料（指定含 `kunten_tei_xml/` 的目錄） |
+| `BUDDHA_SHINZEN_DIR`, `BUDDHA_SHOKU_SHINZEN_DIR`, `BUDDHA_KOBO_ZENSHU_DIR`, `BUDDHA_TEIHON_KOBO_ZENSHU_DIR` | 使用 `$BUDDHA_DIR` 以外的活字叢書資料（指定含 `kunten_tei_xml/` 的目錄） |
 | `BUDDHA_HL_PREFIX`, `BUDDHA_HL_SUFFIX` | highlight marker |
 | `BUDDHA_SNIPPET_PREFIX`, `BUDDHA_SNIPPET_SUFFIX` | pipeline snippet marker |
 | `BUDDHA_REPO_MIN_DELAY_MS`, `BUDDHA_REPO_USER_AGENT`, `BUDDHA_REPO_RESPECT_ROBOTS` | 下載資料時的 rate/robots 禮貌設定 |
@@ -400,7 +397,7 @@ golden 輸出包含 CLI version，因此 release bump 時 `tasks/golden/*/versio
 
 ## 釋出
 
-目前釋出版本：`1.1.0`
+目前釋出版本：`1.2.0`
 
 版本號反映位置：
 
@@ -418,10 +415,10 @@ golden 輸出包含 CLI version，因此 release bump 時 `tasks/golden/*/versio
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # 建立 commit、push branch、建立 v0.7.0 tag、push tag、建立 GitHub Release
-scripts/release.sh 1.1.0 --push --tag --release --auto-notes
+scripts/release.sh 1.2.0 --push --tag --release --auto-notes
 
 # 使用 CHANGELOG 而非 GitHub generated notes
-scripts/release.sh 1.1.0 --push --tag --release
+scripts/release.sh 1.2.0 --push --tag --release
 ```
 
 注意：`scripts/release.sh` 只會明確 stage 並 commit 版本管理檔案；執行前仍請檢查 worktree 狀態。

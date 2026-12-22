@@ -18,6 +18,8 @@
 | RESEARCH / ローカル研究・ヨーガ/ヴェーダーンタ OA アーカイブ | install/init 後ローカル（`$BUDDHA_DIR/RESEARCH`） | コレクション別検索（`research-search --collection`）、`RS:...` 取得（`JOYS`, `ADVAITA_SHARADA`, `WISDOMLIB_YOGA`, `ARCHIVE_YOGA`、および任意の仏教学OAコレクション `OEAW`/`WSTB`/`BDK`/`84000`/`JGB`/`RET` 等） |
 | SHINZEN / 真言宗全書 TEI | `$BUDDHA_DIR/SHINZEN/kunten_tei_xml` 配下のローカルファイル | ページタイトル検索、行対応の正規表現検索、TEI/plain 取得 |
 | SHOKU_SHINZEN / 続真言宗全書 TEI | `$BUDDHA_DIR/SHOKU_SHINZEN/kunten_tei_xml` 配下のローカルファイル | 作品カタログ、頁検索、校訂適用済み plain 取得 |
+| KOBO_ZENSHU / 弘法大師全集（増補三版） TEI | `$BUDDHA_DIR/KOBO_ZENSHU/kunten_tei_xml` 配下のローカルファイル | SHINZEN と同じ |
+| TEIHON_KOBO_ZENSHU / 定本弘法大師全集 TEI | `$BUDDHA_DIR/TEIHON_KOBO_ZENSHU/kunten_tei_xml` 配下のローカルファイル | SHINZEN と同じ |
 | SAT 大蔵経DB | オンライン、キャッシュあり | 検索、詳細取得（`--find` 対応）、pipeline |
 | SATi 大正蔵図像部（全12巻＋別紙） | オンライン、キャッシュあり | `sati-search`（`--vol`, `--toc`）、`sati-fetch --download`（IIIF 頁画像） |
 | 浄土宗全書 | オンライン、キャッシュあり | 検索、`lineno` によるページ取得 |
@@ -82,18 +84,18 @@ unified MCP tools は既定で有効です（`BUDDHA_UNIFIED_TOOLS=0` で無効�
 
 | ツール | 用途 |
 |--------|------|
-| `search` | 全文検索。`source` を省くか `"local"` を渡すと、導入済みのローカルコーパスのうち検索語の字種に合うものを検索し、`source: "all"` で導入済みの全コーパスを検索します。コーパスを一つ指定する（`cbeta`、`tipitaka`、`gretil`、`sarit`、`muktabodha`、`shinzen`、`shoku_shinzen`）ことも、オンラインの `sat` / `jozen` を指定することもできます。`offset` で一致ファイルの続きを取り、`loose: true` でラテン文字のダイアクリティカルと大小文字を無視します |
+| `search` | 全文検索。`source` を省くか `"local"` を渡すと、導入済みのローカルコーパスのうち検索語の字種に合うものを検索し、`source: "all"` で導入済みの全コーパスを検索します。コーパスを一つ指定する（`cbeta`、`tipitaka`、`gretil`、`sarit`、`muktabodha`、`shinzen`、`shoku_shinzen`、`kobo_zenshu`、`teihon_kobo_zenshu`）ことも、オンラインの `sat` / `jozen` を指定することもできます。`offset` で一致ファイルの続きを取り、`loose: true` でラテン文字のダイアクリティカルと大小文字を無視します |
 | `fetch` | `id` で本文を取得します（`lb`、`lineNumber`、文字範囲なども指定可）。`ids` ではローカルの ID を最大10件まとめて取得でき、各 ID に `ID@lb` / `ID:行` で位置を付けられます（既定は1件2000字まで） |
 | `verify` | 引用を校訂後のローカル本文と照らし、`exact` / `variant` / `partial` / `not_found` と、位置・出典を返します |
-| `work_catalog` | `shinzen` / `shoku_shinzen` で書名・著者から作品を探し、`SZW` / `SKZW` と実行可能な次アクションを返します |
+| `work_catalog` | `shinzen` / `shoku_shinzen` / `kobo_zenshu` / `teihon_kobo_zenshu` で書名・著者から作品を探し、`SZW` / `SKZW` / `KDZW` / `KDTW` と実行可能な次アクションを返します |
 | `title_search` | ローカル indexed corpus のタイトル検索 |
-| `pipeline` | `cbeta`、`gretil`、`sarit`、`muktabodha`、`shinzen`、`shoku_shinzen`、`sat` の検索と任意の自動取得。通常の取得は `search` → 返された `nextAction` を使います |
+| `pipeline` | `cbeta`、`gretil`、`sarit`、`muktabodha`、`shinzen`、`shoku_shinzen`、`kobo_zenshu`、`teihon_kobo_zenshu`、`sat` の検索と任意の自動取得。通常の取得は `search` → 返された `nextAction` を使います |
 | `resolve` | 経典名・別名・ID から候補 ID と次の fetch 呼び出しを返します |
 | `tibetan_search` | チベット語オンライン全文検索。単独ツールとして維持 |
 
 結果の本文（取得した本文や検索結果の一覧）は、`content` と `structuredContent.text` の両方に入ります。`structuredContent` だけをモデルに渡すクライアントでも本文を読めるようにするためです。`structuredContent` には状態・継続位置・出典・エラー・実行可能な `nextActions` も入ります。応答を小さくしたい場合は `BUDDHA_MCP_STRUCTURED_TEXT=0` で `structuredContent.text` を省けます。
 
-横断 `search` は字種でコーパスを選びます。漢字・かなの検索語は CBETA・SHINZEN・SHOKU_SHINZEN、ラテン文字の検索語（ダイアクリティカルの有無を問わない）は Tipitaka・GRETIL・SARIT・MUKTABODHA、両方を含む検索語は全部が対象です。コーパスごとに一致ファイルの総数と、全体の `maxResults` の範囲で先頭のヒットを返します。導入していないコーパスは `skipped` と示し、SAT・浄土宗全書・チベット語の検索は実行せず、次アクションとして案内します。
+横断 `search` は字種でコーパスを選びます。漢字・かなの検索語は CBETA・SHINZEN・SHOKU_SHINZEN・KOBO_ZENSHU・TEIHON_KOBO_ZENSHU、ラテン文字の検索語（ダイアクリティカルの有無を問わない）は Tipitaka・GRETIL・SARIT・MUKTABODHA、両方を含む検索語は全部が対象です。コーパスごとに一致ファイルの総数と、全体の `maxResults` の範囲で先頭のヒットを返します。導入していないコーパスは `skipped` と示し、SAT・浄土宗全書・チベット語の検索は実行せず、次アクションとして案内します。
 
 `verify` は `fetch` と同じ校訂後の本文を読み、句読点や訓点などを飛ばして引用を句として照合します。`variant` では異なる字の組（例: 応/應）を示します。`lb` / `lineNumber` を指定し、その位置に引用がなければ `locationMismatch: true` と実際の位置を返します。一致した最長部分が2字以上かつ引用の半分以上なら `partial` としてその部分を返し、それに満たなければ `not_found` と検索の案内を返します。照合できるのはローカルのコーパスだけです。
 
@@ -107,7 +109,7 @@ CBETA の CLI fetch と unified MCP fetch は、既定で TEI ヘッダーと目
 
 `buddha doctor --json` は、導入済みのバイナリと全ローカルコーパスのパスを機械可読の JSON で返します。各項目の `available` で利用できるかが分かります。`doctor` は、名前の重複したディレクトリ、古いバックアップ、壊れたリンク、存在しないパスを指すインデックス、旧形式のログを警告しますが、ファイルは削除しません。
 
-ローカルの検索・取得・インデックス作成は、コーパスを自動では取得しません。対応するコーパスは `buddha init` またはインストーラーで取得し、SHINZEN・SHOKU_SHINZEN は別途用意してください。`buddha update --yes` は `$BUDDHA_DIR/bin` に導入したバイナリでインデックスを再構築します。
+ローカルの検索・取得・インデックス作成は、コーパスを自動では取得しません。対応するコーパスは `buddha init` またはインストーラーで取得し、SHINZEN・SHOKU_SHINZEN・KOBO_ZENSHU・TEIHON_KOBO_ZENSHU は別途用意してください。`buddha update --yes` は `$BUDDHA_DIR/bin` に導入したバイナリでインデックスを再構築します。
 
 どのコーパスにある文か分からないときは、導入済みのコーパスをまとめて検索します。`--source` を省くか `--source local` を付けると検索語の字種でコーパスを選び、`--source all` では全部を検索します。`--source` にはコーパスを一つ、またはオンラインの `sat` / `jozen` も指定できます（値の一覧は `buddha search --help`）。
 
@@ -163,7 +165,7 @@ buddha muktabodha-fetch --id "<file-stem>" --max-chars 4000 --json
 0749c27 意云何？是諸恒河沙寧為多不？」須菩提言：「甚
 ```
 
-行を指定した取得は、既定で前2行・後5行を返します（`--context-before`、`--context-after` で変更）。2行目の命令は最大10件の ID をまとめて取得します。各 ID には `ID@lb` か `ID:行` で位置を付けられ、1件あたり `--max-chars`（既定2000字）までを返します。`T9999` のように存在しない ID はその項目だけがエラーになり、ほかの ID の結果は返ります。`buddha fetch` は ID の接頭辞でコーパスを選びます（`T…`/`X…` は CBETA、`DN…`/`MN…` は Tipitaka、`SZ…` は SHINZEN、`SKZ…` は SHOKU_SHINZEN）。接頭辞のないファイル名は導入済みのコーパスから探すので、複数のコーパスにある場合は `--source` で指定し、題名から探すときは `resolve` を使ってください。オプションは `buddha fetch --help` と `buddha schema --command fetch --json` で確認できます。
+行を指定した取得は、既定で前2行・後5行を返します（`--context-before`、`--context-after` で変更）。2行目の命令は最大10件の ID をまとめて取得します。各 ID には `ID@lb` か `ID:行` で位置を付けられ、1件あたり `--max-chars`（既定2000字）までを返します。`T9999` のように存在しない ID はその項目だけがエラーになり、ほかの ID の結果は返ります。`buddha fetch` は ID の接頭辞でコーパスを選びます（`T…`/`X…` は CBETA、`DN…`/`MN…` は Tipitaka、`SZ…` は SHINZEN、`SKZ…` は SHOKU_SHINZEN、`KDZ…` は KOBO_ZENSHU、`KDT…` は TEIHON_KOBO_ZENSHU）。接頭辞のないファイル名は導入済みのコーパスから探すので、複数のコーパスにある場合は `--source` で指定し、題名から探すときは `resolve` を使ってください。オプションは `buddha fetch --help` と `buddha schema --command fetch --json` で確認できます。
 
 題名や通称から ID を探す場合:
 
@@ -214,23 +216,14 @@ buddha shoku-shinzen-fetch --id SKZW0001 --max-chars 2000 --json
 
 `--offset N`（MCP では `offset`、別名 `offs`）は、決まった順に並べた一致ファイルの先頭 N 件を飛ばします。ローカルの検索と pipeline は `totalFilesMatched` を返し、続きがあれば `nextOffset` と次の検索アクションも返します。`--text` では1行目が `6–10 of 2688 matching files shown; next: --offset 10` のようになります。総数以上の offset は、警告付きの空のページを返します。
 
-ふつうの検索語は、改行やタグをまたいで句として照合します。CBETA・SHINZEN・SHOKU_SHINZEN では `A|B` の形も同じです。それ以外の正規表現の記号を含む検索語は正規表現として扱い、1行の中でしか一致しません。応答の `_meta.queryMode`（`phrase`、`regex`、`loose`）で区別でき、正規表現のときは行をまたがない旨の警告が付きます。Tipitaka・GRETIL・SARIT・MUKTABODHA の検索は、合成形と分解形、`ṃ` と `ṁ` を同じ字として扱います。`--loose`（`gretil-pipeline` も対応、MCP では `loose: true`）を付けると、さらにダイアクリティカルと大小文字を無視し、Harvard-Kyoto 表記も受け付けます。たとえば `dharmakaya` で `dharmakāya` が見つかります。`--loose` と正規表現は併用できず、ASCII だけの検索語で0件のときは `--loose` での再検索を案内します。
+ふつうの検索語は、改行やタグをまたいで句として照合します。CBETA と活字叢書の4種（SHINZEN・SHOKU_SHINZEN・KOBO_ZENSHU・TEIHON_KOBO_ZENSHU）では `A|B` の形も同じです。それ以外の正規表現の記号を含む検索語は正規表現として扱い、1行の中でしか一致しません。応答の `_meta.queryMode`（`phrase`、`regex`、`loose`）で区別でき、正規表現のときは行をまたがない旨の警告が付きます。Tipitaka・GRETIL・SARIT・MUKTABODHA の検索は、合成形と分解形、`ṃ` と `ṁ` を同じ字として扱います。`--loose`（`gretil-pipeline` も対応、MCP では `loose: true`）を付けると、さらにダイアクリティカルと大小文字を無視し、Harvard-Kyoto 表記も受け付けます。たとえば `dharmakaya` で `dharmakāya` が見つかります。`--loose` と正規表現は併用できず、ASCII だけの検索語で0件のときは `--loose` での再検索を案内します。
 
-`shinzen-work-catalog` が返す `SZW` 作品IDをそのまま fetch すると、作品の冒頭ページへ自動解決されます（`_meta.resolvedFromWork`）。SHINZEN の JSON 応答では、検索ヒットと fetch 結果に best-effort の `biblio` metadata を含めます。書名・著者は TEI header ではなく、CiNii/佛學數位圖書館などの公開目録、ローカル総目次、巻頭題、柱、奥書、周辺頁から推定します。fetch 結果には、事前生成した `shinzen-work-catalog.json` に基づく `work` metadata と、そのまま引用に使える `_meta.preferredCitation`（例: 頼瑜『即身成佛義顯得鈔』、真言宗全書 第13巻 047頁）も含めます。生成された `citation` を採用できるかは `confidence` を見て判断してください。カタログ entry の値は `medium`・`range-only`・`metadata-only` のいずれかで、`metadata-only` は書誌としては引用可能（書名・著者は確認済み）だが頁範囲が未確定という意味です。この場合は作品IDの fetch ではなく SHINZEN 内の検索を使ってください。未確定の場合はページ単位の引用と warning を返します。
+活字叢書の4種（真言宗全書・続真言宗全書・弘法大師全集 増補三版・定本弘法大師全集）は、同じファイル配置と同じ命令（`shinzen-*`、`shoku-shinzen-*`、`kobo-zenshu-*`、`teihon-kobo-zenshu-*`）を使います。
 
-真言宗全書の work catalog は同梱の公開目録ベース TSV を優先します。総目次画像を補助 OCR する場合は、Tesseract ではなくローカルの `ndlkotenocr-rs` を使います。
+- `kunten_tei_xml/volume_VV_page_PPP.xml` に頁画像1枚分の本文を置きます。`PPP` は画像番号で、ページID（`SZ27p0021` は第27巻の画像21）にも使います。印刷された頁番号ではありません。
+- `catalog/works.tsv` は作品の一覧（書名・著者・始まりと終わりの画像番号・旧ID・注記）です。`catalog/pages.tsv` は、画像ごとの印刷頁・作品（頁の途中から始まる作品は `ID@行番号`）・巻次の対応表です。どちらも直接読み、書き換えれば次の検索から反映されるので、目録用のインデックスを作り直す必要はありません。
 
-```bash
-scripts/ocr-shinzen-somokuji.sh
-buddha shinzen-work-catalog-index
-```
-
-書目範囲や著者データを改善したあと、各書の事前概要を更新する場合:
-
-```bash
-scripts/build-shinzen-work-summaries.py
-buddha shinzen-work-catalog-index
-```
+書名と引用はこの2つの表だけから取り、本文中の語から推定しません。`_meta.preferredCitation` は印刷頁で示し（例: `玄靜『水尾灌頂式』、真言宗全書 第27巻 19頁`）、画像番号と印刷頁は `imageNumber`・`printedPage` に分けて返します。目録に作品のない頁は `書名未確定`、頁番号のない葉は `画像NNN（頁付けなし）` と示します。作品IDを fetch すると作品の最初の頁が開き（`_meta.resolvedFromWork`）、旧い作品IDも引き続き使えます。本文は OCR なので、引用の前に頁画像（`_meta.imagePath`）と照合してください。
 
 オンラインソース:
 
@@ -284,6 +277,8 @@ buddha version
 | SARIT | `asvaghosa-buddhacarita` |
 | SHINZEN | `SZ09p0243`（ページ）、`SZW0001`（作品。冒頭ページが開く） |
 | SHOKU_SHINZEN | `SKZ02p0128`（ページ）、`SKZW0001`（作品） |
+| KOBO_ZENSHU | `KDZ01p0512`（ページ）、`KDZW0016`（作品） |
+| TEIHON_KOBO_ZENSHU | `KDT03p0021`（ページ）、`KDTW0015`（作品） |
 | 浄土宗全書 | `J01_0200B19` 形式の `lineno` |
 
 > 注記: 確実に自動判定できるのは `sa_` 接頭辞つきの GRETIL id のみです。GRETIL/SARIT/MUKTABODHA の素のファイル stem（例 `saddharmapuNDarIka`、`asvaghosa-buddhacarita`）は、`source` 省略時にローカルコーパスへ自動プローブして解決します。確実性を求める場合は `source` を明示してください。
@@ -341,6 +336,8 @@ $BUDDHA_DIR/
     ARCHIVE_YOGA/
   SHINZEN/kunten_tei_xml/
   SHOKU_SHINZEN/kunten_tei_xml/
+  KOBO_ZENSHU/kunten_tei_xml/
+  TEIHON_KOBO_ZENSHU/kunten_tei_xml/
 ```
 
 主な環境変数:
@@ -362,7 +359,7 @@ $BUDDHA_DIR/
 | `BUDDHA_MCP_AUTO_FILES` | 自動取得する既定ファイル数 |
 | `BUDDHA_MCP_AUTO_MATCHES` | 自動取得する既定 match 数 |
 | `BUDDHA_MCP_INLINE_MAX_CHARS` | MCP inline text の上限。超過時は `cache/mcp-spill/` へ退避。`0` で無効 |
-| `BUDDHA_SHINZEN_DIR`, `BUDDHA_SHOKU_SHINZEN_DIR` | `$BUDDHA_DIR` の外にある SHINZEN / SHOKU_SHINZEN のデータを使う（`kunten_tei_xml/` を含むディレクトリを指定） |
+| `BUDDHA_SHINZEN_DIR`, `BUDDHA_SHOKU_SHINZEN_DIR`, `BUDDHA_KOBO_ZENSHU_DIR`, `BUDDHA_TEIHON_KOBO_ZENSHU_DIR` | `$BUDDHA_DIR` の外にある 活字叢書のデータを使う（`kunten_tei_xml/` を含むディレクトリを指定） |
 | `BUDDHA_HL_PREFIX`, `BUDDHA_HL_SUFFIX` | highlight marker |
 | `BUDDHA_SNIPPET_PREFIX`, `BUDDHA_SNIPPET_SUFFIX` | pipeline snippet marker |
 | `BUDDHA_REPO_MIN_DELAY_MS`, `BUDDHA_REPO_USER_AGENT`, `BUDDHA_REPO_RESPECT_ROBOTS` | データ取得時の rate/robots 配慮 |
@@ -400,7 +397,7 @@ golden 出力には CLI version も含まれるため、release bump では `tas
 
 ## リリース
 
-現在のリリースバージョン: `1.1.0`
+現在のリリースバージョン: `1.2.0`
 
 バージョン番号の反映先:
 
@@ -418,10 +415,10 @@ golden 出力には CLI version も含まれるため、release bump では `tas
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # commit、branch push、v0.7.0 tag、tag push、GitHub Release を作成
-scripts/release.sh 1.1.0 --push --tag --release --auto-notes
+scripts/release.sh 1.2.0 --push --tag --release --auto-notes
 
 # GitHub generated notes ではなく CHANGELOG を release notes に使う
-scripts/release.sh 1.1.0 --push --tag --release
+scripts/release.sh 1.2.0 --push --tag --release
 ```
 
 注意: `scripts/release.sh` はバージョン管理対象ファイルだけを明示的に stage して commit します。実行前に worktree の状態を確認してください。

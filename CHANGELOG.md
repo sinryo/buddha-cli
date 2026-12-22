@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-22
+
+### Added
+- **弘法大師全集**: two new local corpora, `kobo_zenshu` (増補三版, IDs `KDZ…`/`KDZW…`) and `teihon_kobo_zenshu` (定本, `KDT…`/`KDTW…`), with the same search, fetch, title search, work catalog, resolve and verify support as `shinzen` in both the CLI and MCP.
+- `imageNumber` and `printedPage` in print-collection results.
+
+### Changed
+- `shinzen` / `shoku_shinzen` titles, authors and page numbers now come from `catalog/works.tsv` and `catalog/pages.tsv` in the corpus. Titles are no longer guessed from page text; pages without a confirmed work are shown as `書名未確定`. Citations give the printed page instead of the image number. Page IDs are unchanged and former work IDs still resolve.
+- The four print collections share one implementation in `buddha-core`, `buddha-cli` and `buddha-mcp`.
+- The daemon socket is now `$BUDDHA_DIR/cache/buddha-v2.sock`, so a daemon from an older version is never used by this one.
+- `shinzen-work-catalog-index` and `shoku-shinzen-work-catalog-index` no longer build anything: the catalog files are read directly.
+
+### Changed
+- Version bumped: `buddha-core` 1.2.0, `buddha` 1.2.0, `buddha-mcp` 1.2.0.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

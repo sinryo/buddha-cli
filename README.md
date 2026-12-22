@@ -18,6 +18,8 @@ Languages: English | [日本語](README.ja.md) | [繁體中文](README.zh-TW.md)
 | RESEARCH / local OA research & Yoga/Vedanta archives | local after install/init (`$BUDDHA_DIR/RESEARCH`) | collection-filtered search (`research-search`), `RS:...` fetch (`JOYS`, `ADVAITA_SHARADA`, `WISDOMLIB_YOGA`, `ARCHIVE_YOGA`, plus optional Buddhist OA archives such as `OEAW`/`WSTB`/`BDK`/`84000`/`JGB`/`RET`) |
 | SHINZEN / 真言宗全書 TEI | local files under `$BUDDHA_DIR/SHINZEN/kunten_tei_xml` | page title search, line-aware regex search, TEI/plain fetch |
 | SHOKU_SHINZEN / 続真言宗全書 TEI | local files under `$BUDDHA_DIR/SHOKU_SHINZEN/kunten_tei_xml` | work catalog, page search, corrected plain-text fetch |
+| KOBO_ZENSHU / 弘法大師全集（増補三版） TEI | local files under `$BUDDHA_DIR/KOBO_ZENSHU/kunten_tei_xml` | same as SHINZEN |
+| TEIHON_KOBO_ZENSHU / 定本弘法大師全集 TEI | local files under `$BUDDHA_DIR/TEIHON_KOBO_ZENSHU/kunten_tei_xml` | same as SHINZEN |
 | SAT Daizokyo database | online, cached | search, detail fetch (`--find`), pipeline |
 | SATi Taisho Iconography (Vols. 1–12) | online, cached | `sati-search` (`--vol`, `--toc`), `sati-fetch --download` (IIIF page images) |
 | Jodo Shu Zensho | online, cached | search, page fetch by `lineno` |
@@ -82,10 +84,10 @@ Unified MCP tools are enabled by default (`BUDDHA_UNIFIED_TOOLS=0` disables them
 
 | Tool | Purpose |
 |------|---------|
-| `search` | Full-text search. Omit `source` (or pass `"local"`) to search the installed local corpora that match the query's script; `source: "all"` searches every installed local corpus. Also takes one corpus (`cbeta`, `tipitaka`, `gretil`, `sarit`, `muktabodha`, `shinzen`, `shoku_shinzen`) or the online `sat` / `jozen`. `offset` pages through matching files; `loose: true` ignores Latin diacritics and case |
+| `search` | Full-text search. Omit `source` (or pass `"local"`) to search the installed local corpora that match the query's script; `source: "all"` searches every installed local corpus. Also takes one corpus (`cbeta`, `tipitaka`, `gretil`, `sarit`, `muktabodha`, `shinzen`, `shoku_shinzen`, `kobo_zenshu`, `teihon_kobo_zenshu`) or the online `sat` / `jozen`. `offset` pages through matching files; `loose: true` ignores Latin diacritics and case |
 | `fetch` | Retrieve text by `id` (with `lb`, `lineNumber`, character range, etc.), or up to 10 local IDs at once as `ids`, each with an optional `ID@lb` / `ID:line` locator (2000 characters per item by default) |
 | `verify` | Check a quotation against the corrected local text; returns `exact` / `variant` / `partial` / `not_found`, the location and a citation |
-| `work_catalog` | Find works by title/author in `shinzen` or `shoku_shinzen`; returns `SZW`/`SKZW` entries and executable next actions |
+| `work_catalog` | Find works by title/author in `shinzen`, `shoku_shinzen`, `kobo_zenshu` or `teihon_kobo_zenshu`; returns `SZW`/`SKZW`/`KDZW`/`KDTW` entries and executable next actions |
 | `title_search` | Title search in local indexed corpora |
 | `pipeline` | Search plus optional auto-fetch for supported corpora; prefer explicit `search` → returned `nextAction` for normal retrieval |
 | `resolve` | Crosswalk a human title/alias/ID to candidate corpus IDs and next fetch calls |
@@ -93,7 +95,7 @@ Unified MCP tools are enabled by default (`BUDDHA_UNIFIED_TOOLS=0` disables them
 
 Results put the readable text (the passage or the hit list) in both `content` and `structuredContent.text`, so clients that pass only `structuredContent` to the model still see it. `structuredContent` also carries status, cursors, citations, errors and executable `nextActions`. Set `BUDDHA_MCP_STRUCTURED_TEXT=0` to drop the duplicate text and keep responses smaller.
 
-Cross-corpus `search` selects corpora by script: Han/kana queries search CBETA, SHINZEN and SHOKU_SHINZEN; Latin queries, with or without diacritics, search Tipitaka, GRETIL, SARIT and MUKTABODHA; mixed queries search both. Each corpus reports its total of matching files and its first hits within the overall `maxResults`. Corpora that are not installed are listed as `skipped`, and SAT, Jozen and Tibetan search are offered as next actions rather than queried.
+Cross-corpus `search` selects corpora by script: Han/kana queries search CBETA, SHINZEN, SHOKU_SHINZEN, KOBO_ZENSHU and TEIHON_KOBO_ZENSHU; Latin queries, with or without diacritics, search Tipitaka, GRETIL, SARIT and MUKTABODHA; mixed queries search both. Each corpus reports its total of matching files and its first hits within the overall `maxResults`. Corpora that are not installed are listed as `skipped`, and SAT, Jozen and Tibetan search are offered as next actions rather than queried.
 
 `verify` reads the same corrected text as `fetch` and matches the quote as a phrase, skipping punctuation and reading aids. `variant` lists the differing character pairs (for example 応/應). When a supplied `lb`/`lineNumber` does not contain the quote, the result carries `locationMismatch: true` and the actual location. `partial` returns the longest matching part when it is at least two characters and half the quote; anything weaker is `not_found` with search actions. Only local corpora can be verified.
 
@@ -107,7 +109,7 @@ CBETA CLI fetch and unified MCP fetch default to readable text without the TEI h
 
 Use `buddha doctor --json` for a machine-readable inventory of installed binaries and all local corpus paths; each item has an explicit `available` boolean. `doctor` also warns about duplicate directories, old backups, broken links, index entries pointing at missing paths and legacy logs; it never deletes anything.
 
-Local search, fetch and index commands never download corpora. Install supported corpora with `buddha init` or the installer; SHINZEN and SHOKU_SHINZEN require separate local data. `buddha update --yes` installs into `$BUDDHA_DIR/bin` and uses that binary for the index rebuild.
+Local search, fetch and index commands never download corpora. Install supported corpora with `buddha init` or the installer; SHINZEN, SHOKU_SHINZEN, KOBO_ZENSHU and TEIHON_KOBO_ZENSHU require separate local data. `buddha update --yes` installs into `$BUDDHA_DIR/bin` and uses that binary for the index rebuild.
 
 Search every installed corpus when you do not know where a passage is. Without `--source` (or with `--source local`), the query's script picks the corpora; `--source all` searches all of them. `--source` also takes one corpus, or `sat` / `jozen` for the online databases (`buddha search --help` lists the values):
 
@@ -214,23 +216,14 @@ buddha shoku-shinzen-fetch --id SKZW0001 --max-chars 2000 --json
 
 `--offset N` (MCP `offset`, alias `offs`) skips N matching files in a fixed order. Local searches and pipelines return `totalFilesMatched`, `nextOffset` and a continuation action while more files remain; with `--text` the first line reads `6–10 of 2688 matching files shown; next: --offset 10`. An offset at or beyond the total returns an empty page with a warning.
 
-Plain queries match as phrases across line breaks and markup; in CBETA, SHINZEN and SHOKU_SHINZEN so do `A|B` alternatives. Other queries with regex syntax run as regular expressions, which match within one line only; the response reports `_meta.queryMode` (`phrase`, `regex` or `loose`) and warns about the line limit. Tipitaka, GRETIL, SARIT and MUKTABODHA searches treat NFC/NFD and `ṃ`/`ṁ` as equal; `--loose` (also `gretil-pipeline`, MCP `loose: true`) additionally ignores diacritics and case and accepts Harvard-Kyoto, so `dharmakaya` finds `dharmakāya`. Combining `--loose` with a regex is an argument error, and a zero-hit ASCII query suggests retrying with `--loose`.
+Plain queries match as phrases across line breaks and markup; in CBETA and the four print collections (SHINZEN, SHOKU_SHINZEN, KOBO_ZENSHU, TEIHON_KOBO_ZENSHU) so do `A|B` alternatives. Other queries with regex syntax run as regular expressions, which match within one line only; the response reports `_meta.queryMode` (`phrase`, `regex` or `loose`) and warns about the line limit. Tipitaka, GRETIL, SARIT and MUKTABODHA searches treat NFC/NFD and `ṃ`/`ṁ` as equal; `--loose` (also `gretil-pipeline`, MCP `loose: true`) additionally ignores diacritics and case and accepts Harvard-Kyoto, so `dharmakaya` finds `dharmakāya`. Combining `--loose` with a regex is an argument error, and a zero-hit ASCII query suggests retrying with `--loose`.
 
-Fetching a `SZW` work ID (from `shinzen-work-catalog`) resolves to the work's first page automatically (`_meta.resolvedFromWork`). SHINZEN JSON responses include best-effort `biblio` metadata for search hits and fetch results. It derives work title/author from public catalog records such as CiNii and NTU Buddhist Digital Library, plus local global TOC images, opening titles, running titles, and colophons, not from the TEI header. Fetch results also include `work` metadata from the precomputed `shinzen-work-catalog.json` and a ready-to-quote `_meta.preferredCitation` (for example 頼瑜『即身成佛義顯得鈔』、真言宗全書 第13巻 047頁). Use `confidence` to decide whether the generated `citation` is citable; catalog entries carry `medium`, `range-only`, or `metadata-only`, where `metadata-only` means the work is citable (title/author verified) but its page range is unresolved, so search within SHINZEN instead of fetching by work ID. Unresolved hits keep page-level citation and a warning.
+The four print collections share one layout and one set of commands (`shinzen-*`, `shoku-shinzen-*`, `kobo-zenshu-*`, `teihon-kobo-zenshu-*`):
 
-The SHINZEN work catalog prefers the bundled public-catalog TSV. If you need auxiliary OCR for the SHINZEN global table-of-contents images, use the local `ndlkotenocr-rs` pipeline rather than Tesseract:
+- `kunten_tei_xml/volume_VV_page_PPP.xml` holds one page image each. `PPP` is the image number, which also forms the page ID (`SZ27p0021` is volume 27, image 21) and is not the printed page.
+- `catalog/works.tsv` lists the works with title, author, first and last image, former IDs and notes; `catalog/pages.tsv` maps every image to its printed page, its work (`ID`, or `ID@LINE` when a work starts in the middle of a page) and its chapter. Both are read as they are and picked up again when they change, so there is no catalog index to rebuild.
 
-```bash
-scripts/ocr-shinzen-somokuji.sh
-buddha shinzen-work-catalog-index
-```
-
-To refresh the precomputed work summaries after improving ranges or metadata:
-
-```bash
-scripts/build-shinzen-work-summaries.py
-buddha shinzen-work-catalog-index
-```
+Titles and citations come only from these two files, never from words found in the page text. `_meta.preferredCitation` gives the printed page (for example `玄靜『水尾灌頂式』、真言宗全書 第27巻 19頁`), while `imageNumber` and `printedPage` are returned separately. A page without a work in the catalog is shown as `書名未確定`, and a page without a printed number as `画像NNN（頁付けなし）`. Fetching a work ID resolves to its first page (`_meta.resolvedFromWork`), and former work IDs keep working. The page text is OCR, so check it against the page image (`_meta.imagePath`) before quoting.
 
 Online sources:
 
@@ -269,7 +262,7 @@ For low-token AI use:
 
 1. If an ID is known, call `fetch` directly.
 2. If the corpus is unknown, call `search` without `source`, then run the `fetch` line (CLI) or `nextAction` (MCP) shown for the most relevant hit. It keeps the hit's `lb` or line number and a small context.
-3. If you only have a title or alias, call `resolve` (or `work_catalog` for SHINZEN/SHOKU_SHINZEN works).
+3. If you only have a title or alias, call `resolve` (or `work_catalog` for works in the four print collections).
 4. Before quoting, call `verify` with the ID and the quote, and cite `preferredCitation` or `citation` from its result.
 5. Fetch several passages in one call with `ids`; continue long text from `structuredContent.page.nextStartChar` and more hits with `offset`.
 6. Use `highlight` for exploration; fetch without markers when quoting the original text. Use `pipeline` only when you want a multi-file summary or automated search-to-fetch flow.
@@ -284,6 +277,8 @@ Common direct IDs:
 | SARIT | `asvaghosa-buddhacarita` |
 | SHINZEN | `SZ09p0243` (page), `SZW0001` (work; opens the first page) |
 | SHOKU_SHINZEN | `SKZ02p0128` (page), `SKZW0001` (work) |
+| KOBO_ZENSHU | `KDZ01p0512` (page), `KDZW0016` (work) |
+| TEIHON_KOBO_ZENSHU | `KDT03p0021` (page), `KDTW0015` (work) |
 | Jodo Shu Zensho | `J01_0200B19` style `lineno` |
 
 > Note: only GRETIL ids carrying the `sa_` prefix auto-detect reliably. Bare file stems for GRETIL/SARIT/MUKTABODHA (e.g. `saddharmapuNDarIka`, `asvaghosa-buddhacarita`) are auto-probed against the local corpora when `source` is omitted; specify `source` explicitly for reliability.
@@ -341,6 +336,8 @@ $BUDDHA_DIR/
     ARCHIVE_YOGA/
   SHINZEN/kunten_tei_xml/
   SHOKU_SHINZEN/kunten_tei_xml/
+  KOBO_ZENSHU/kunten_tei_xml/
+  TEIHON_KOBO_ZENSHU/kunten_tei_xml/
 ```
 
 Useful environment variables:
@@ -362,7 +359,7 @@ Useful environment variables:
 | `BUDDHA_MCP_AUTO_FILES` | Default number of auto-fetched files |
 | `BUDDHA_MCP_AUTO_MATCHES` | Default matches per auto-fetched file |
 | `BUDDHA_MCP_INLINE_MAX_CHARS` | Inline MCP text limit before spilling to `cache/mcp-spill/`; `0` disables |
-| `BUDDHA_SHINZEN_DIR`, `BUDDHA_SHOKU_SHINZEN_DIR` | Use SHINZEN / SHOKU_SHINZEN data outside `$BUDDHA_DIR` (the directory that contains `kunten_tei_xml/`) |
+| `BUDDHA_SHINZEN_DIR`, `BUDDHA_SHOKU_SHINZEN_DIR`, `BUDDHA_KOBO_ZENSHU_DIR`, `BUDDHA_TEIHON_KOBO_ZENSHU_DIR` | Use a print collection outside `$BUDDHA_DIR` (the directory that contains `kunten_tei_xml/`) |
 | `BUDDHA_HL_PREFIX`, `BUDDHA_HL_SUFFIX` | Highlight markers |
 | `BUDDHA_SNIPPET_PREFIX`, `BUDDHA_SNIPPET_SUFFIX` | Pipeline snippet markers |
 | `BUDDHA_REPO_MIN_DELAY_MS`, `BUDDHA_REPO_USER_AGENT`, `BUDDHA_REPO_RESPECT_ROBOTS` | Data download politeness controls |
@@ -400,7 +397,7 @@ Golden output includes the CLI version, so a release bump can intentionally chan
 
 ## Release
 
-Current release version: `1.1.0`.
+Current release version: `1.2.0`.
 
 Version numbers live in:
 
@@ -418,10 +415,10 @@ Release helper:
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # Create commit, push branch, create v0.7.0 tag, push tag, create GitHub Release with generated notes
-scripts/release.sh 1.1.0 --push --tag --release --auto-notes
+scripts/release.sh 1.2.0 --push --tag --release --auto-notes
 
 # Use CHANGELOG notes instead of GitHub generated notes
-scripts/release.sh 1.1.0 --push --tag --release
+scripts/release.sh 1.2.0 --push --tag --release
 ```
 
 Important: `scripts/release.sh` runs `git add -A` and commits. Review the working tree before using it, especially when unrelated changes are present.
