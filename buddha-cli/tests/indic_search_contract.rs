@@ -265,7 +265,7 @@ fn missing_source_searches_available_local_corpora() {
             .as_array()
             .unwrap()
             .len(),
-        3
+        5
     );
     fs::remove_dir_all(root).unwrap();
 }

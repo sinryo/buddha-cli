@@ -1,5 +1,5 @@
 //! Local cross-corpus operations shared by CLI and MCP. Never builds indexes or writes data.
-use crate::{path_resolver::*, text_utils::*, *};
+use crate::{path_resolver::*, print_corpus::is_print_source, text_utils::*, *};
 use serde_json::{json, Value};
 
 pub const LOCAL_SOURCES: &[&str] = &[
@@ -10,6 +10,8 @@ pub const LOCAL_SOURCES: &[&str] = &[
     "muktabodha",
     "shinzen",
     "shoku_shinzen",
+    "kobo_zenshu",
+    "teihon_kobo_zenshu",
     "research",
 ];
 
@@ -20,10 +22,8 @@ pub fn root(source: &str) -> Option<PathBuf> {
         "gretil" => gretil_root(),
         "sarit" => sarit_root(),
         "muktabodha" => muktabodha_root(),
-        "shinzen" => shinzen_kunten_tei_root(),
-        "shoku_shinzen" => shoku_shinzen_kunten_tei_root(),
         "research" => research_root(),
-        _ => return None,
+        _ => print_corpus::corpus(source)?.tei_root(),
     })
 }
 
@@ -34,10 +34,8 @@ pub fn local_path(source: &str, id: &str) -> Option<PathBuf> {
         "gretil" => resolve_gretil_path_direct(id),
         "sarit" => resolve_sarit_path_direct(id),
         "muktabodha" => resolve_muktabodha_path_direct(id),
-        "shinzen" => resolve_shinzen_path_direct(id),
-        "shoku_shinzen" => resolve_shoku_shinzen_path_direct(id),
         "research" => resolve_research_path_direct(id),
-        _ => None,
+        _ => print_corpus::corpus(source).and_then(|c| c.page_path(id)),
     }
     .filter(|p| p.is_file())
 }
@@ -84,17 +82,17 @@ pub fn search_all(
         .filter(|s| {
             explicit_all
                 || (!han && !latin)
-                || (han && matches!(*s, "cbeta" | "shinzen" | "shoku_shinzen"))
-                || (latin && !matches!(*s, "cbeta" | "shinzen" | "shoku_shinzen"))
+                || (han && is_cjk_source(s))
+                || (latin && !is_cjk_source(s))
         })
         .collect();
     let groups: Vec<Value> = selected.par_iter().map(|source| {
         let path = root(source).unwrap();
         if !path.is_dir() { return json!({"source":source,"status":"skipped","reason":"Local corpus is not installed"}); }
-        let cjk = matches!(*source,"cbeta"|"shinzen"|"shoku_shinzen");
+        let cjk = is_cjk_source(source);
         let pattern = if cjk { phrase_regex_literal(query, XML_PHRASE_GAP).unwrap_or_else(||query.into()) } else { indic_query_pattern(query,loose) };
         let page_limit = max_results.min(3);
-        let (mut page_hits, total) = match *source {
+        let (page_hits, total) = match *source {
             "cbeta" => cbeta_grep_ordered_page(&path, &pattern, offset, page_limit, max_matches, GrepOrder::Canon),
             _ => {
                 let hits = match *source {
@@ -102,21 +100,16 @@ pub fn search_all(
                     "gretil" => gretil_grep(&path, &pattern, usize::MAX, max_matches),
                     "sarit" => sarit_grep(&path, &pattern, usize::MAX, max_matches),
                     "muktabodha" => muktabodha_grep(&path, &pattern, usize::MAX, max_matches),
-                    "shinzen" => shinzen_grep(&path, query, usize::MAX, max_matches),
-                    "shoku_shinzen" => shoku_shinzen_grep(&path, query, usize::MAX, max_matches),
                     "research" => research_grep(&path, &pattern, None, usize::MAX, max_matches),
-                    _ => unreachable!(),
+                    _ => print_corpus::corpus(source).map_or_else(Vec::new, |c| {
+                        print_corpus_grep(c, &path, query, usize::MAX, max_matches)
+                    }),
                 };
                 let total = hits.len();
                 let page: Vec<GrepResult> = hits.into_iter().skip(offset).take(page_limit).collect();
                 (page, total)
             }
         };
-        if !page_hits.is_empty() && matches!(*source, "shinzen" | "shoku_shinzen") {
-            if let Some(catalog) = catalog(source) {
-                apply_shinzen_work_titles(&mut page_hits, &catalog, *source == "shoku_shinzen");
-            }
-        }
         let results: Vec<Value> = page_hits.iter().map(|hit| {
             let mut v = serde_json::to_value(hit).unwrap();
             let mut args = json!({"source":source,"id":hit.file_id,"contextBefore":2,"contextAfter":5});
@@ -180,13 +173,13 @@ pub fn batch_search(
                 if !path.is_dir() {
                     return json!({"query":query,"source":src,"status":"skipped","reason":"Local corpus is not installed","totalFilesMatched":0,"results":[]});
                 }
-                let cjk = matches!(src.as_str(), "cbeta" | "shinzen" | "shoku_shinzen");
+                let cjk = is_cjk_source(src);
                 let pattern = if cjk {
                     phrase_regex_literal(query, XML_PHRASE_GAP).unwrap_or_else(|| query.clone())
                 } else {
                     indic_query_pattern(query, loose)
                 };
-                let (mut page_hits, total) = match src.as_str() {
+                let (page_hits, total) = match src.as_str() {
                     "cbeta" => cbeta_grep_ordered_page(
                         &path,
                         &pattern,
@@ -209,12 +202,6 @@ pub fn batch_search(
                             "muktabodha" => {
                                 muktabodha_grep(&path, &pattern, usize::MAX, max_matches_per_file)
                             }
-                            "shinzen" => {
-                                shinzen_grep(&path, query, usize::MAX, max_matches_per_file)
-                            }
-                            "shoku_shinzen" => {
-                                shoku_shinzen_grep(&path, query, usize::MAX, max_matches_per_file)
-                            }
                             "research" => research_grep(
                                 &path,
                                 &pattern,
@@ -222,18 +209,15 @@ pub fn batch_search(
                                 usize::MAX,
                                 max_matches_per_file,
                             ),
-                            _ => Vec::new(),
+                            _ => print_corpus::corpus(src).map_or_else(Vec::new, |c| {
+                                print_corpus_grep(c, &path, query, usize::MAX, max_matches_per_file)
+                            }),
                         };
                         let total = hits.len();
                         let page = hits.into_iter().take(max_results).collect();
                         (page, total)
                     }
                 };
-                if !page_hits.is_empty() && matches!(src.as_str(), "shinzen" | "shoku_shinzen") {
-                    if let Some(cat) = catalog(src) {
-                        apply_shinzen_work_titles(&mut page_hits, &cat, src == "shoku_shinzen");
-                    }
-                }
                 let results: Vec<Value> = page_hits
                     .iter()
                     .map(|hit| {
@@ -554,66 +538,57 @@ pub fn outline_local(
         return Err("Only local corpora are supported for outline".into());
     }
 
-    // SHINZEN / SHOKU_SHINZEN work IDs (SZW... / SKZW...) map to multi-page ranges in the catalog.
-    if matches!(resolved_source.as_str(), "shinzen" | "shoku_shinzen") {
-        if let Some(cat) = catalog(&resolved_source) {
-            if let Some(work) = find_shinzen_work_by_id(&cat, id) {
-                let start_p: usize = work.range.start_page.parse().unwrap_or(1);
-                let end_p: usize = work
-                    .range
-                    .end_page
-                    .as_deref()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(start_p);
-                let same_vol = work
-                    .range
-                    .end_volume
-                    .as_deref()
-                    .is_none_or(|ev| ev == work.range.start_volume);
-                let page_count = if same_vol && end_p >= start_p {
-                    end_p - start_p + 1
-                } else {
-                    1
-                };
-                let step = (page_count / 12).max(1);
-                let mut sections = Vec::new();
-                if same_vol {
-                    let mut p = start_p;
-                    let mut idx = 0usize;
-                    while p <= end_p {
-                        let pid = if resolved_source == "shoku_shinzen" {
-                            shoku_shinzen_id(&work.range.start_volume, &format!("{p:03}"))
-                        } else {
-                            shinzen_id(&work.range.start_volume, &format!("{p:03}"))
-                        };
-                        sections.push(json!({
-                            "index": idx,
-                            "kind": "page",
-                            "level": 1,
-                            "title": format!("第{}巻 p.{:03}", work.range.start_volume, p),
-                            "pageId": pid,
-                            "nextAction": action("fetch", json!({"source":resolved_source,"id":pid,"contextBefore":2,"contextAfter":10})),
-                        }));
-                        idx += 1;
-                        if p == end_p {
-                            break;
-                        }
-                        p = (p + step).min(end_p);
-                    }
+    // 作品 ID（SZW… / SKZW… / KDZW… / KDTW…）は、目録の範囲を頁で刻んで見せる。
+    if let Some(corpus) = print_corpus::corpus(&resolved_source) {
+        let cat = corpus.catalog();
+        if let Some(work) = cat.work(id) {
+            let range = &work.range;
+            let volume = &range.start_volume;
+            let start_p: usize = range.start_page.parse().unwrap_or(0);
+            let end_p: usize = range
+                .end_page
+                .as_deref()
+                .filter(|_| range.end_volume.as_ref() == Some(volume))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(start_p);
+            let resolved = !range.start_id.is_empty();
+            let page_count = if resolved { end_p - start_p + 1 } else { 0 };
+            let step = (page_count / 12).max(1);
+            let mut pages: Vec<usize> = Vec::new();
+            if resolved {
+                pages.extend((start_p..=end_p).step_by(step));
+                if pages.last() != Some(&end_p) {
+                    pages.push(end_p);
                 }
-                return Ok(json!({
-                    "id": work.id,
-                    "matchedId": work.id,
-                    "source": resolved_source,
-                    "title": work.title,
-                    "author": work.author,
-                    "citation": work.range.citation,
-                    "pageCount": page_count,
-                    "depth": depth,
-                    "sectionCount": sections.len(),
-                    "sections": sections,
-                }));
             }
+            let sections: Vec<Value> = pages
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    let page = format!("{p:03}");
+                    let pid = corpus.page_id(volume, &page);
+                    json!({
+                        "index": idx,
+                        "kind": "page",
+                        "level": 1,
+                        "title": corpus.section(volume, &page, cat.page(volume, &page)),
+                        "pageId": pid,
+                        "nextAction": action("fetch", json!({"source":resolved_source,"id":pid,"contextBefore":2,"contextAfter":10})),
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "id": work.id,
+                "matchedId": work.id,
+                "source": resolved_source,
+                "title": work.title,
+                "author": work.author,
+                "citation": range.citation,
+                "pageCount": page_count,
+                "depth": depth,
+                "sectionCount": sections.len(),
+                "sections": sections,
+            }));
         }
     }
 
@@ -628,7 +603,7 @@ pub fn outline_local(
 
     let raw_sections = match doc.source.as_str() {
         "cbeta" => extract_cbeta_outline_sections(&doc.xml, depth),
-        "shinzen" | "shoku_shinzen" => {
+        source if is_print_source(source) => {
             let lines = extract_shinzen_lines(&doc.xml);
             lines
                 .into_iter()
@@ -652,7 +627,7 @@ pub fn outline_local(
     } else {
         doc.xml.len()
     };
-    let is_cjk = matches!(doc.source.as_str(), "cbeta" | "shinzen" | "shoku_shinzen");
+    let is_cjk = is_cjk_source(&doc.source);
     let mut total_query_hits = 0usize;
     let mut sections_json: Vec<Value> = Vec::with_capacity(raw_sections.len());
     for (idx, sec) in raw_sections.iter().enumerate() {
@@ -738,13 +713,9 @@ pub fn outline_local(
     Ok(out)
 }
 
-fn catalog(source: &str) -> Option<ShinzenWorkCatalog> {
-    let name = if source == "shinzen" {
-        "shinzen-work-catalog.json"
-    } else {
-        "shoku-shinzen-work-catalog.json"
-    };
-    fast_search::load_work_catalog_fast(&cache_dir().join(name), SHINZEN_WORK_CATALOG_INDEX_VERSION)
+/// 漢字の句検索をする手元の叢書か。
+fn is_cjk_source(source: &str) -> bool {
+    source == "cbeta" || is_print_source(source)
 }
 
 fn is_plain_text_path(path: &Path) -> bool {
@@ -760,6 +731,7 @@ struct Document {
     xml: String,
     text: String,
     citation: String,
+    biblio: Option<ShinzenBibliography>,
     include_notes: bool,
 }
 fn document(id: &str, source: Option<&str>) -> Result<Document, String> {
@@ -775,18 +747,14 @@ fn document_with_options(
         return Err("Only local corpora are supported".into());
     }
     let mut page_id = id.to_string();
-    let mut work: Option<ShinzenWorkEntry> = None;
-    let cat = if matches!(source.as_str(), "shinzen" | "shoku_shinzen") {
-        catalog(&source)
-    } else {
-        None
-    };
-    if let Some(cat) = &cat {
-        if let Some(entry) = find_shinzen_work_by_id(cat, id) {
+    let corpus = print_corpus::corpus(&source);
+    if let Some(corpus) = corpus {
+        if let Some(entry) = corpus.catalog().work(id) {
             page_id = shinzen_work_start_fetch_id(entry)
                 .ok_or("Work has no resolved page range")?
                 .into();
-            work = Some(entry.clone());
+        } else if let Some((volume, page)) = corpus.parse_page_id(id) {
+            page_id = corpus.page_id(&volume, &page.to_string());
         }
     }
     let path =
@@ -800,28 +768,24 @@ fn document_with_options(
         is_plain_text_path(&path),
         include_notes,
     );
-    let citation = if source == "shinzen" {
-        let b = resolve_shinzen_bibliography_for_path(&root(&source).unwrap(), &path)
-            .ok_or("Invalid page")?;
-        if work.is_none() {
-            let (v, p) = parse_shinzen_volume_page(&path).unwrap();
-            work = cat
-                .as_ref()
-                .and_then(|c| find_shinzen_work_for_page(c, &v, &p));
-        }
-        shinzen_preferred_citation(&b, work.as_ref())
-    } else if source == "shoku_shinzen" {
-        let (v, p) = parse_shinzen_volume_page(&path).ok_or("Invalid page filename")?;
-        if work.is_none() {
-            let (v, p) = parse_shinzen_volume_page(&path).unwrap();
-            work = cat
-                .as_ref()
-                .and_then(|c| find_shinzen_work_for_page(c, &v, &p));
-        }
-        shoku_shinzen_preferred_citation(&v, &p, work.as_ref())
-    } else {
-        page_id.clone()
-    };
+    let biblio = corpus.and_then(|corpus| {
+        let (volume, page) = parse_shinzen_volume_page(&path)?;
+        Some(match corpus.catalog().work(id) {
+            // 作品 ID で開いたときは、頁の途中から始まる作品でもその作品名で引く。
+            Some(work) => {
+                let mut b = corpus.bibliography(&volume, &page);
+                b.citation = corpus.citation(&b.page_citation, Some(work));
+                b.work_id = Some(work.id.clone());
+                b.work_title = Some(work.title.clone());
+                b.author = work.author.clone();
+                b
+            }
+            None => corpus.bibliography(&volume, &page),
+        })
+    });
+    let citation = biblio
+        .as_ref()
+        .map_or_else(|| page_id.clone(), |b| b.citation.clone());
     Ok(Document {
         source,
         id: page_id,
@@ -829,6 +793,7 @@ fn document_with_options(
         xml,
         text,
         citation,
+        biblio,
         include_notes,
     })
 }
@@ -851,7 +816,7 @@ pub fn split_locator(input: &str) -> Result<(String, Option<String>, Option<usiz
 fn extract(doc: &Document, raw: &str) -> String {
     match doc.source.as_str() {
         "cbeta" => extract_cbeta_plain_from_snippet(raw, &cbeta_gaiji_map_fast(&doc.xml), false),
-        "shinzen" | "shoku_shinzen" => extract_shinzen_text(raw),
+        source if is_print_source(source) => extract_shinzen_text(raw),
         _ if is_plain_text_path(&doc.path) => raw.to_string(),
         _ => extract_text_opts(raw, false),
     }
@@ -893,7 +858,7 @@ pub fn fetch_local_with_options(
     } else {
         (options.lb.clone(), options.line_number)
     };
-    let doc = document(&id, source)?;
+    let mut doc = document(&id, source)?;
     let line = if let Some(lb) = &lb {
         let position = lb_markers(&doc.xml)
             .into_iter()
@@ -904,9 +869,15 @@ pub fn fetch_local_with_options(
     } else {
         line
     };
+    if let (Some(corpus), Some(n)) = (print_corpus::corpus(&doc.source), line) {
+        if let Some(b) = doc.biblio.as_mut() {
+            *b = corpus.bibliography_at(&corpus.tei_root(), &b.volume, &b.page, Some(n));
+            doc.citation = b.citation.clone();
+        }
+    }
     let mut context_raw = None;
     let text = if let Some(n) = line {
-        if matches!(doc.source.as_str(), "shinzen" | "shoku_shinzen") {
+        if is_print_source(&doc.source) {
             if !extract_shinzen_lines(&doc.xml)
                 .iter()
                 .any(|l| l.number == n)
@@ -918,26 +889,17 @@ pub fn fetch_local_with_options(
                     "invalid argument: line {n} out of range (valid range {min}-{max})"
                 ));
             }
-            if doc.source == "shoku_shinzen" {
-                let lines = extract_shinzen_lines(&doc.xml);
-                let corrected = apply_shoku_page_corrections(
-                    &lines,
-                    &doc.id,
-                    &load_shoku_corrections(&shoku_shinzen_root()),
-                );
-                lines
-                    .iter()
-                    .zip(corrected)
-                    .filter(|(l, _)| {
-                        l.number >= n.saturating_sub(options.context_before)
-                            && l.number <= n.saturating_add(options.context_after)
-                    })
-                    .map(|(l, t)| format!("[{}] {}", l.number, t))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                extract_shinzen_context(&doc.xml, n, options.context_before, options.context_after)
-            }
+            let lines = extract_shinzen_lines(&doc.xml);
+            lines
+                .iter()
+                .zip(corrected_lines(&doc.source, &doc.id, &lines))
+                .filter(|(l, _)| {
+                    l.number >= n.saturating_sub(options.context_before)
+                        && l.number <= n.saturating_add(options.context_after)
+                })
+                .map(|(l, t)| format!("[{}] {}", l.number, t))
+                .collect::<Vec<_>>()
+                .join("\n")
         } else {
             if n == 0 || n > doc.xml.lines().count() {
                 return Err(format!(
@@ -973,19 +935,21 @@ pub fn fetch_local_with_options(
         }
     }
     let mut result = json!({"id":id,"status":"ok","source":doc.source,"text":body,"citation":cite,"preferredCitation":cite,"matchedId":doc.id,"sourcePath":doc.path,"totalLength":total,"returnedStart":start,"returnedEnd":end,"truncated":end<total});
-    if matches!(doc.source.as_str(), "shinzen" | "shoku_shinzen") {
-        let vp = parse_shinzen_volume_page(&doc.path);
+    if let (Some(corpus), Some(b)) = (print_corpus::corpus(&doc.source), &doc.biblio) {
         let raw_img = extract_shinzen_graphic_url(&doc.xml);
-        let (img_path, img_avail) = resolve_shinzen_page_image(
-            raw_img.as_deref(),
-            vp.as_ref().map(|(v, _)| v.as_str()),
-            vp.as_ref().map(|(_, p)| p.as_str()),
-            doc.source == "shoku_shinzen",
-        );
+        let (img_path, img_avail) =
+            resolve_page_image(corpus, raw_img.as_deref(), &b.volume, &b.page);
         if let Some(img) = img_path {
             result["imagePath"] = json!(img);
         }
         result["imageAvailable"] = json!(img_avail);
+        result["volume"] = json!(b.volume);
+        result["imageNumber"] = json!(b.image_number);
+        result["printedPage"] = json!(b.printed_page);
+        result["workId"] = json!(b.work_id);
+        result["workTitle"] = json!(b.work_title);
+        result["author"] = json!(b.author);
+        result["chapter"] = json!(b.chapter);
     }
     if let Some((start, end)) = range {
         result["lbStart"] = json!(start);
@@ -1084,6 +1048,14 @@ fn chars(text: &str) -> Vec<(usize, char, char)> {
     out
 }
 
+/// 画像で確かめた校訂（corrections.json）を当てた行。
+pub fn corrected_lines(source: &str, page_id: &str, lines: &[ShinzenLine]) -> Vec<String> {
+    let corrections = print_corpus::corpus(source)
+        .map(|c| load_page_corrections(&c.root()))
+        .unwrap_or_default();
+    apply_page_corrections(lines, page_id, &corrections)
+}
+
 fn body_text(source: &str, id: &str, xml: &str, plain_file: bool) -> String {
     body_text_opts(source, id, xml, plain_file, false)
 }
@@ -1103,13 +1075,9 @@ fn body_text_opts(
                 extract_cbeta_plain_from_xml(xml, false)
             }
         }
-        "shinzen" => extract_shinzen_text(xml),
-        "shoku_shinzen" => apply_shoku_page_corrections(
-            &extract_shinzen_lines(xml),
-            id,
-            &load_shoku_corrections(&shoku_shinzen_root()),
-        )
-        .join("\n"),
+        source if is_print_source(source) => {
+            corrected_lines(source, id, &extract_shinzen_lines(xml)).join("\n")
+        }
         _ if plain_file => xml.to_string(),
         _ => extract_text_opts(xml, include_notes),
     }
@@ -1129,7 +1097,7 @@ fn prefix_count(doc: &Document, raw_end: usize) -> usize {
 /// Match the display text while ignoring annotated reading aids, as phrase search does.
 fn verification_chars(doc: &Document) -> Vec<(usize, char, char)> {
     let original = chars(&doc.text);
-    if !matches!(doc.source.as_str(), "shinzen" | "shoku_shinzen") {
+    if !is_print_source(&doc.source) {
         return original;
     }
     static SKIP_RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -1192,7 +1160,7 @@ pub fn verify_with_options(
             )
         })
     } else if let Some(n) = line {
-        if matches!(doc.source.as_str(), "shinzen" | "shoku_shinzen") {
+        if is_print_source(&doc.source) {
             markers
                 .iter()
                 .position(|(_, s)| s.parse::<usize>().ok() == Some(n))
@@ -1340,9 +1308,15 @@ pub fn verify_with_options(
         result["location"] =
             json!({"lbStart":from,"lbEnd":to,"lineNumber":raw_line(p),"lineEnd":raw_line(end)});
         citation = cbeta_citation(&stem_from(&doc.path), &from, Some(&to)).unwrap_or(citation);
-    } else if matches!(doc.source.as_str(), "shinzen" | "shoku_shinzen") {
-        let (v, p) = parse_shinzen_volume_page(&doc.path).unwrap();
-        result["location"] = json!({"volume":v,"page":p,"lineNumber":first.as_ref().and_then(|(_,s)|s.parse::<usize>().ok()),"lineEnd":last.as_ref().and_then(|(_,s)|s.parse::<usize>().ok())});
+    } else if is_print_source(&doc.source) {
+        let line_of =
+            |m: &Option<(usize, String)>| m.as_ref().and_then(|(_, s)| s.parse::<usize>().ok());
+        let (line, line_end) = (line_of(&first), line_of(&last));
+        if let (Some(corpus), Some(b)) = (print_corpus::corpus(&doc.source), &doc.biblio) {
+            let b = corpus.bibliography_at(&corpus.tei_root(), &b.volume, &b.page, line);
+            result["location"] = json!({"volume":b.volume,"page":b.page,"imageNumber":b.image_number,"printedPage":b.printed_page,"lineNumber":line,"lineEnd":line_end});
+            citation = b.citation;
+        }
     } else {
         let starts = std::iter::once(0)
             .chain(doc.xml.match_indices('\n').map(|(p, _)| p + 1))
@@ -1492,10 +1466,7 @@ pub fn render(value: &Value) -> String {
                                     .unwrap_or_default(),
                                 preview(
                                     m["context"].as_str().unwrap_or(""),
-                                    matches!(
-                                        g["source"].as_str(),
-                                        Some("cbeta" | "shinzen" | "shoku_shinzen")
-                                    )
+                                    g["source"].as_str().is_some_and(is_cjk_source)
                                 )
                             ));
                         }
@@ -1599,6 +1570,119 @@ pub fn response(id: Value, value: Result<Value, String>) -> Value {
     }
 }
 
+/// `resolve` の候補のうち、活字叢書の作品 ID・頁 ID と一致するもの。
+pub fn resolve_print_ids(
+    query: &str,
+    sources: &[String],
+    prefer_source: Option<&str>,
+) -> Vec<(f32, Value)> {
+    let q: String = query.split_whitespace().collect();
+    let Some(corpus) = print_corpus::corpus_for_id(&q) else {
+        return Vec::new();
+    };
+    if !sources.iter().any(|s| s == corpus.source) {
+        return Vec::new();
+    }
+    let mut cand = if corpus.is_work_id(&q) {
+        match corpus.catalog().work(&q) {
+            Some(work) => work_candidate(corpus, work, 1.0, "work-catalog"),
+            None => return Vec::new(),
+        }
+    } else {
+        let Some((volume, page)) = corpus.parse_page_id(&q) else {
+            return Vec::new();
+        };
+        let page = format!("{page:03}");
+        let id = corpus.page_id(&volume, &page);
+        json!({
+            "source": corpus.source,
+            "id": id,
+            "title": corpus.bibliography(&volume, &page).citation,
+            "score": 1.0,
+            "fetch": {"tool": corpus.tool("fetch"), "args": {"id": id}},
+        })
+    };
+    cand["resolvedBy"] = json!("direct-id");
+    vec![(1.20 + prefer_bias(corpus.source, prefer_source), cand)]
+}
+
+/// `resolve` の候補のうち、活字叢書の書名・著者、または巻・頁の表示に当たるもの。
+pub fn resolve_print_titles(
+    query: &str,
+    sources: &[String],
+    limit_per_source: usize,
+    min_score: f32,
+    prefer_source: Option<&str>,
+) -> Vec<(f32, Value)> {
+    let mut out = Vec::new();
+    for corpus in print_corpus::PRINT_CORPORA {
+        if !sources.iter().any(|s| s == corpus.source) {
+            continue;
+        }
+        let bias = prefer_bias(corpus.source, prefer_source);
+        let catalog = corpus.catalog();
+        for (score, hit) in corpus.title_search(query, limit_per_source) {
+            if score < min_score {
+                continue;
+            }
+            out.push(match catalog.work(&hit.id) {
+                // 作品は頁の見出しより先に出す。
+                Some(work) => (
+                    score + 0.05 + bias,
+                    work_candidate(corpus, work, score, "work-catalog"),
+                ),
+                None => (
+                    score + bias,
+                    json!({
+                        "source": corpus.source,
+                        "id": hit.id,
+                        "title": hit.title,
+                        "score": score,
+                        "path": hit.path,
+                        "fetch": {"tool": corpus.tool("fetch"), "args": {"id": hit.id}},
+                        "resolvedBy": "title-index"
+                    }),
+                ),
+            });
+        }
+    }
+    out
+}
+
+fn prefer_bias(source: &str, prefer_source: Option<&str>) -> f32 {
+    if prefer_source == Some(source) {
+        0.02
+    } else {
+        0.0
+    }
+}
+
+fn work_candidate(
+    corpus: &print_corpus::PrintCorpus,
+    work: &ShinzenWorkEntry,
+    score: f32,
+    resolved_by: &str,
+) -> Value {
+    let mut v = json!({
+        "source": corpus.source,
+        "id": work.id,
+        "title": work.title,
+        "author": work.author,
+        "score": score,
+        "rangeCitation": work.range.citation,
+        "confidence": work.confidence,
+        "resolvedBy": resolved_by
+    });
+    if shinzen_work_start_fetch_id(work).is_some() {
+        v["fetch"] =
+            json!({"tool": corpus.tool("fetch"), "args": {"id": work.id, "maxChars": 2000}});
+    } else {
+        v["note"] = json!("page range unresolved; work is citable but has no fetchable pages");
+        v["next"] = json!({"tool": corpus.tool("search"), "args": {"query": work.title}});
+    }
+    v
+}
+
 /// Drop fetch advice for syntactically recognized but absent direct IDs.
 pub fn check_direct_candidate(candidate: &mut Value) {
     if candidate["resolvedBy"] != "direct-id" {
@@ -1609,18 +1693,13 @@ pub fn check_direct_candidate(candidate: &mut Value) {
     if !LOCAL_SOURCES.contains(&source) {
         return;
     }
-    let available = if id.to_ascii_uppercase().starts_with("SZW")
-        || id.to_ascii_uppercase().starts_with("SKZW")
-    {
-        catalog(source)
-            .and_then(|c| {
-                find_shinzen_work_by_id(&c, id)
-                    .and_then(|w| shinzen_work_start_fetch_id(w))
-                    .map(str::to_owned)
-            })
-            .is_some_and(|id| local_path(source, &id).is_some())
-    } else {
-        local_path(source, id).is_some()
+    let available = match print_corpus::corpus(source) {
+        Some(corpus) if corpus.is_work_id(id) => corpus
+            .catalog()
+            .work(id)
+            .and_then(shinzen_work_start_fetch_id)
+            .is_some_and(|id| corpus.page_path(id).is_some()),
+        _ => local_path(source, id).is_some(),
     };
     if !available {
         let next = action("title_search", json!({"source":source,"query":id}));

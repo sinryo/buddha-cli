@@ -271,10 +271,10 @@ pub(crate) fn corpus_grep_summary_to_string(
 ) -> anyhow::Result<String> {
     let is_regex = buddha_core::text_utils::looks_like_user_regex(query)
         || (query.contains('|')
-            && !matches!(
-                fetch_cmd,
-                "cbeta-fetch" | "shinzen-fetch" | "shoku-shinzen-fetch"
-            ));
+            && fetch_cmd != "cbeta-fetch"
+            && !buddha_core::print_corpus::PRINT_CORPORA
+                .iter()
+                .any(|c| fetch_cmd.strip_suffix("-fetch") == Some(c.slug)));
     let warning = "Regex matches do not cross lines. Remove regex symbols to search as a phrase.";
     if json {
         let mut meta = serde_json::json!({
@@ -371,7 +371,7 @@ fn corpus_grep_summary_inner(
 }
 
 /// Text-mode rendering of a fetch whose `_meta` carries `matchedId` / `preferredCitation`
-/// (SHINZEN, SHOKU_SHINZEN): citation header, body, continuation hint.
+/// (活字叢書): citation header, body, continuation hint.
 pub(crate) fn print_text_fetch(meta: &serde_json::Value, body: &str) {
     let id = meta.get("matchedId").and_then(|v| v.as_str()).unwrap_or("");
     let cite = meta

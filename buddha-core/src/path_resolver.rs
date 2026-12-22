@@ -1,3 +1,4 @@
+use crate::print_corpus::PrintCorpus;
 use crate::IndexEntry;
 use glob::glob;
 use ignore::WalkBuilder;
@@ -49,72 +50,6 @@ pub fn research_root() -> PathBuf {
         return PathBuf::from(p);
     }
     buddha_home().join("RESEARCH")
-}
-pub fn shinzen_root() -> PathBuf {
-    if let Ok(p) = std::env::var("BUDDHA_SHINZEN_DIR") {
-        return PathBuf::from(p);
-    }
-    buddha_home().join("SHINZEN")
-}
-pub fn shinzen_kunten_tei_root() -> PathBuf {
-    shinzen_root().join("kunten_tei_xml")
-}
-
-/// 続真言宗全書(SHOKU_SHINZEN)。SHINZEN と同一の volme_XX_page_YYY.xml 形式。
-pub fn shoku_shinzen_root() -> PathBuf {
-    if let Ok(p) = std::env::var("BUDDHA_SHOKU_SHINZEN_DIR") {
-        return PathBuf::from(p);
-    }
-    buddha_home().join("SHOKU_SHINZEN")
-}
-pub fn shoku_shinzen_kunten_tei_root() -> PathBuf {
-    shoku_shinzen_root().join("kunten_tei_xml")
-}
-pub fn shoku_shinzen_library_available() -> bool {
-    let root = shoku_shinzen_kunten_tei_root();
-    if !root.is_dir() {
-        return false;
-    }
-    WalkBuilder::new(root)
-        .max_depth(Some(1))
-        .hidden(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .build()
-        .filter_map(|entry| entry.ok())
-        .any(|entry| {
-            entry.file_type().is_some_and(|ft| ft.is_file())
-                && entry
-                    .path()
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.eq_ignore_ascii_case("xml"))
-                    .unwrap_or(false)
-        })
-}
-pub fn shinzen_library_available() -> bool {
-    let root = shinzen_kunten_tei_root();
-    if !root.is_dir() {
-        return false;
-    }
-    WalkBuilder::new(root)
-        .max_depth(Some(1))
-        .hidden(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .build()
-        .filter_map(|entry| entry.ok())
-        .any(|entry| {
-            entry.file_type().is_some_and(|ft| ft.is_file())
-                && entry
-                    .path()
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.eq_ignore_ascii_case("xml"))
-                    .unwrap_or(false)
-        })
 }
 pub fn cache_dir() -> PathBuf {
     buddha_home().join("cache")
@@ -909,28 +844,6 @@ pub fn resolve_research_by_id(index: &[IndexEntry], id: &str) -> Option<PathBuf>
     None
 }
 
-pub fn resolve_shinzen_path_direct(id: &str) -> Option<PathBuf> {
-    let re = Regex::new(r"^SZ(\d+)p(\d+)$").ok()?;
-    let caps = re.captures(id)?;
-    let volume = caps.get(1)?.as_str();
-    let page_raw = caps.get(2)?.as_str();
-    let page_num = page_raw.parse::<usize>().ok()?;
-    let filename = format!("volume_{}_page_{:03}.xml", volume, page_num);
-    let path = shinzen_kunten_tei_root().join(filename);
-    path.exists().then_some(path)
-}
-
-pub fn resolve_shinzen_by_id(index: &[IndexEntry], id: &str) -> Option<PathBuf> {
-    if let Some(path) = resolve_shinzen_path_direct(id) {
-        return Some(path);
-    }
-    index
-        .iter()
-        .find(|e| e.id == id)
-        .map(|e| PathBuf::from(&e.path))
-        .filter(|p| p.exists())
-}
-
 /// Candidate roots for local kukai-tei page-image archives (`真言宗全書` / `続真言宗全書_images`).
 pub fn kukai_tei_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -946,150 +859,67 @@ pub fn kukai_tei_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn parse_vol_page_from_graphic_url(raw_url: &str) -> Option<(usize, usize)> {
-    static RE_JP: OnceLock<Regex> = OnceLock::new();
-    static RE_EN: OnceLock<Regex> = OnceLock::new();
-    let re_jp = RE_JP.get_or_init(|| Regex::new(r"第(\d+)巻[^/]*[/\-](?:page_)?(\d+)").unwrap());
-    if let Some(c) = re_jp.captures(raw_url) {
-        if let (Ok(v), Ok(p)) = (c[1].parse::<usize>(), c[2].parse::<usize>()) {
-            return Some((v, p));
-        }
-    }
-    let re_en =
-        RE_EN.get_or_init(|| Regex::new(r"(?i)vol(?:ume)?[_-]?(\d+)[/\-](?:page_)?(\d+)").unwrap());
-    if let Some(c) = re_en.captures(raw_url) {
-        if let (Ok(v), Ok(p)) = (c[1].parse::<usize>(), c[2].parse::<usize>()) {
-            return Some((v, p));
-        }
-    }
-    None
-}
-
-/// Resolve a SHINZEN or SHOKU_SHINZEN print page image against candidate `kukai-tei` roots.
+/// 頁画像の実体を探す。XML の `graphic` が指す場所、叢書の `images/`、`kukai-tei` の順に見る。
 /// Returns `(resolved_or_original_path, exists_on_disk)`.
-pub fn resolve_shinzen_page_image_at(
+pub fn resolve_page_image_at(
+    corpus: &PrintCorpus,
     roots: &[PathBuf],
     raw_url: Option<&str>,
-    volume: Option<&str>,
-    page: Option<&str>,
-    is_shoku: bool,
+    volume: &str,
+    page: &str,
 ) -> (Option<String>, bool) {
-    if let Some(raw) = raw_url.map(str::trim).filter(|s| !s.is_empty()) {
-        if Path::new(raw).is_file() {
-            return (Some(raw.to_string()), true);
-        }
+    let raw_url = raw_url.map(str::trim).filter(|s| !s.is_empty());
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(raw) = raw_url {
+        candidates.push(PathBuf::from(raw));
+        // `images/vol01/page_060.jpg` のような相対の場所は、叢書のフォルダーから見る。
+        candidates.push(corpus.root().join(raw));
         if let Some((_, suffix)) = raw.split_once("/kukai-tei/") {
-            for root in roots {
-                let candidate = root.join(suffix);
-                if candidate.is_file() {
-                    return (Some(candidate.to_string_lossy().into_owned()), true);
-                }
-            }
+            candidates.extend(roots.iter().map(|root| root.join(suffix)));
         }
     }
-
-    let parsed_vp = match (
-        volume.and_then(|v| v.trim().parse::<usize>().ok()),
-        page.and_then(|p| p.trim().parse::<usize>().ok()),
-    ) {
-        (Some(v), Some(p)) => Some((v, p)),
-        _ => raw_url.and_then(parse_vol_page_from_graphic_url),
-    };
-
-    if let Some((vol_num, page_num)) = parsed_vp {
+    if let (Ok(vol), Ok(page)) = (volume.parse::<usize>(), page.parse::<usize>()) {
         for root in roots {
-            let mut candidates = Vec::new();
-            if is_shoku {
-                let img_dir = root.join("続真言宗全書_images");
-                candidates.push(img_dir.join(format!("第{:02}巻-{:03}.jpg", vol_num, page_num)));
-                candidates.push(img_dir.join(format!("第{:02}巻-{:04}.jpg", vol_num, page_num)));
-                if vol_num == 42 {
-                    candidates.push(img_dir.join(format!("第42巻（解題）-{:03}.jpg", page_num)));
-                    candidates.push(img_dir.join(format!("第42巻（解題）-{:04}.jpg", page_num)));
+            match corpus.source {
+                "shinzen" => {
+                    let dir = root.join("真言宗全書");
+                    let vol_dir = dir.join(format!("第{vol:02}巻"));
+                    candidates.push(vol_dir.join(format!("page_{page:03}.png")));
+                    candidates.push(vol_dir.join(format!("page_{page:04}.png")));
+                    candidates.push(vol_dir.join(format!("page_{page:03}.jpg")));
+                    if vol == 42 {
+                        candidates.push(dir.join("解題").join(format!("page_{page:03}.png")));
+                    }
                 }
-                candidates.push(
-                    root.join("続真言宗全書")
-                        .join(format!("第{:02}巻", vol_num))
-                        .join(format!("page_{:03}.png", page_num)),
-                );
-                candidates.push(
-                    root.join("続真言宗全書")
-                        .join(format!("第{:02}巻", vol_num))
-                        .join(format!("page_{:03}.jpg", page_num)),
-                );
-            } else {
-                let sz_dir = root.join("真言宗全書");
-                candidates.push(
-                    sz_dir
-                        .join(format!("第{:02}巻", vol_num))
-                        .join(format!("page_{:03}.png", page_num)),
-                );
-                candidates.push(
-                    sz_dir
-                        .join(format!("第{:02}巻", vol_num))
-                        .join(format!("page_{:04}.png", page_num)),
-                );
-                candidates.push(
-                    sz_dir
-                        .join(format!("第{:02}巻", vol_num))
-                        .join(format!("page_{:03}.jpg", page_num)),
-                );
-                if vol_num == 42 {
-                    candidates.push(
-                        sz_dir
-                            .join("解題")
-                            .join(format!("page_{:03}.png", page_num)),
-                    );
+                "shoku_shinzen" => {
+                    let dir = root.join("続真言宗全書_images");
+                    candidates.push(dir.join(format!("第{vol:02}巻-{page:03}.jpg")));
+                    candidates.push(dir.join(format!("第{vol:02}巻-{page:04}.jpg")));
+                    if vol == 42 {
+                        candidates.push(dir.join(format!("第42巻（解題）-{page:03}.jpg")));
+                        candidates.push(dir.join(format!("第42巻（解題）-{page:04}.jpg")));
+                    }
+                    let vol_dir = root.join("続真言宗全書").join(format!("第{vol:02}巻"));
+                    candidates.push(vol_dir.join(format!("page_{page:03}.png")));
+                    candidates.push(vol_dir.join(format!("page_{page:03}.jpg")));
                 }
-            }
-            for cand in candidates {
-                if cand.is_file() {
-                    return (Some(cand.to_string_lossy().into_owned()), true);
-                }
+                _ => {}
             }
         }
     }
-
-    (
-        raw_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        false,
-    )
-}
-
-/// Resolve a SHINZEN or SHOKU_SHINZEN print page image against standard `kukai-tei` roots.
-pub fn resolve_shinzen_page_image(
-    raw_url: Option<&str>,
-    volume: Option<&str>,
-    page: Option<&str>,
-    is_shoku: bool,
-) -> (Option<String>, bool) {
-    let roots = kukai_tei_roots();
-    resolve_shinzen_page_image_at(&roots, raw_url, volume, page, is_shoku)
-}
-
-/// 続真言宗全書: ページID(e.g. SKZ09p0243)から直接パス解決。
-pub fn resolve_shoku_shinzen_path_direct(id: &str) -> Option<PathBuf> {
-    let re = Regex::new(r"^SKZ(\d+)p(\d+)$").ok()?;
-    let caps = re.captures(id)?;
-    let volume = caps.get(1)?.as_str();
-    let page_num = caps.get(2)?.as_str().parse::<usize>().ok()?;
-    let filename = format!("volume_{}_page_{:03}.xml", volume, page_num);
-    let path = shoku_shinzen_kunten_tei_root().join(filename);
-    path.exists().then_some(path)
-}
-
-pub fn resolve_shoku_shinzen_by_id(index: &[IndexEntry], id: &str) -> Option<PathBuf> {
-    if let Some(path) = resolve_shoku_shinzen_path_direct(id) {
-        return Some(path);
+    match candidates.into_iter().find(|c| c.is_file()) {
+        Some(found) => (Some(found.to_string_lossy().into_owned()), true),
+        None => (raw_url.map(str::to_string), false),
     }
-    index
-        .iter()
-        .find(|e| e.id == id)
-        .map(|e| PathBuf::from(&e.path))
-        .filter(|p| p.exists())
+}
+
+pub fn resolve_page_image(
+    corpus: &PrintCorpus,
+    raw_url: Option<&str>,
+    volume: &str,
+    page: &str,
+) -> (Option<String>, bool) {
+    resolve_page_image_at(corpus, &kukai_tei_roots(), raw_url, volume, page)
 }
 
 /// Resolve a GRETIL TEI path by id (file stem) using fast direct resolution first, then index fallbacks.
@@ -1298,7 +1128,8 @@ mod tests {
     }
 
     #[test]
-    fn resolves_shinzen_and_shoku_shinzen_page_images_across_moved_roots() {
+    fn resolves_print_corpus_page_images_across_moved_roots() {
+        use crate::print_corpus::{SHINZEN, SHOKU_SHINZEN};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let sz = root.join("真言宗全書/第15巻/page_094.png");
@@ -1310,32 +1141,32 @@ mod tests {
         fs::write(&skz, b"jpg").unwrap();
         fs::write(&skz42, b"jpg").unwrap();
 
-        let (p1, ok1) = resolve_shinzen_page_image_at(
+        let (p1, ok1) = resolve_page_image_at(
+            &SHINZEN,
             std::slice::from_ref(&root),
             Some("/Volumes/commons/kukai-tei/真言宗全書/第15巻/page_094.png"),
-            Some("15"),
-            Some("94"),
-            false,
+            "15",
+            "94",
         );
         assert!(ok1);
         assert_eq!(p1.as_deref(), Some(sz.to_string_lossy().as_ref()));
 
-        let (p2, ok2) = resolve_shinzen_page_image_at(
+        let (p2, ok2) = resolve_page_image_at(
+            &SHOKU_SHINZEN,
             std::slice::from_ref(&root),
             Some("/home/shinryo/skz_img/vol18/page_208.png"),
-            Some("18"),
-            Some("208"),
-            true,
+            "18",
+            "208",
         );
         assert!(ok2);
         assert_eq!(p2.as_deref(), Some(skz.to_string_lossy().as_ref()));
 
-        let (p3, ok3) = resolve_shinzen_page_image_at(
+        let (p3, ok3) = resolve_page_image_at(
+            &SHOKU_SHINZEN,
             std::slice::from_ref(&root),
             None,
-            Some("42"),
-            Some("005"),
-            true,
+            "42",
+            "005",
         );
         assert!(ok3);
         assert_eq!(p3.as_deref(), Some(skz42.to_string_lossy().as_ref()));

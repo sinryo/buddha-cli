@@ -4,10 +4,7 @@ use buddha_core::path_resolver::{
     muktabodha_root, research_root, resolve_cbeta_path_by_id, resolve_gretil_by_id,
     resolve_gretil_path_direct, resolve_muktabodha_by_id, resolve_muktabodha_path_direct,
     resolve_research_by_id, resolve_research_path_direct, resolve_sarit_by_id,
-    resolve_sarit_path_direct, resolve_shinzen_by_id, resolve_shinzen_path_direct,
-    resolve_shoku_shinzen_by_id, resolve_shoku_shinzen_path_direct, resolve_tipitaka_by_id,
-    sarit_root, shinzen_kunten_tei_root, shinzen_library_available, shoku_shinzen_kunten_tei_root,
-    shoku_shinzen_library_available, tipitaka_root,
+    resolve_sarit_path_direct, resolve_tipitaka_by_id, sarit_root, tipitaka_root,
 };
 use buddha_core::text_utils::{
     compute_match_score_precomputed, compute_match_score_sanskrit_precomputed, normalized,
@@ -15,8 +12,7 @@ use buddha_core::text_utils::{
 };
 use buddha_core::{
     build_cbeta_index, build_gretil_index, build_index, build_muktabodha_index,
-    build_research_index, build_sarit_index, build_shinzen_index, build_shoku_shinzen_index,
-    build_tipitaka_index, extract_text,
+    build_research_index, build_sarit_index, build_tipitaka_index, extract_text,
 };
 use clap::{CommandFactory, Parser, Subcommand};
 use rayon::prelude::*;
@@ -162,16 +158,17 @@ fn long_version() -> &'static str {
         - SARIT (Search and Retrieval of Indic Texts)\n\
         - MUKTABODHA (Sanskrit digital library)\n\
         - 真言宗全書 (SHINZEN) and 続真言宗全書 (SHOKU_SHINZEN)\n\
+        - 弘法大師全集 増補三版 (KOBO_ZENSHU) and 定本弘法大師全集 (TEIHON_KOBO_ZENSHU)\n\
         - Research (local scholarly editions, journals, bibliographies under $BUDDHA_DIR/RESEARCH)\n\
         - SAT (SAT Daizōkyō Text Database)\n\
         - 浄土宗全書 (Jodo Shu Zensho — online)\n\
         - Tibetan corpora: Adarsha + BUDA (online)\n\n\
-        Pipeline commands are available for CBETA, GRETIL, SAT, SHINZEN and SHOKU_SHINZEN. Use --json for structured MCP output.\n\
+        Pipeline commands are available for CBETA, GRETIL, SAT, SHINZEN, SHOKU_SHINZEN, KOBO_ZENSHU and TEIHON_KOBO_ZENSHU. Use --json for structured MCP output.\n\
         Also serves as an MCP (Model Context Protocol) server via 'buddha mcp'.",
     after_long_help = "COMMON PATTERNS:\n\
         Verify a quote:    buddha --text cbeta-search \"応無所住而生其心\"   (phrase; crosses lines/variants)\n\
         Read its context:  buddha --text cbeta-fetch T235 --lb 0749c22 --context-before 2 --context-after 5\n\
-        Fetch any ID:      buddha --text fetch SZ13p0006   (T…/X… → cbeta, SZ… → shinzen, SKZ… → shoku-shinzen, DN… → tipitaka)\n\
+        Fetch any ID:      buddha --text fetch SZ13p0006   (T…/X… → cbeta, SZ… → shinzen, SKZ… → shoku-shinzen, KDZ… → kobo-zenshu, KDT… → teihon-kobo-zenshu, DN… → tipitaka)\n\
         Search by title:   buddha cbeta-title-search --query \"般若\" --json\n\
         Fetch by ID:       buddha cbeta-fetch --id T0235 --json\n\
         Full-text search:  buddha cbeta-search --query \"般若波羅蜜\" --json\n\
@@ -213,7 +210,7 @@ enum Commands {
     Search {
         #[arg(long)]
         query: String,
-        #[arg(long, value_parser=["all","local","cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","research","sat","sati","jozen"])]
+        #[arg(long, value_parser=["all","local","cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","kobo_zenshu","teihon_kobo_zenshu","research","sat","sati","jozen"])]
         source: Option<String>,
         #[arg(long, default_value_t = 20)]
         max_results: usize,
@@ -236,7 +233,7 @@ enum Commands {
         #[arg(value_name = "QUERY")]
         positional: Vec<String>,
         /// Local corpus filter (default: local script-routed)
-        #[arg(long, value_parser=["all","local","cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","research"])]
+        #[arg(long, value_parser=["all","local","cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","kobo_zenshu","teihon_kobo_zenshu","research"])]
         source: Option<String>,
         /// Ignore Latin diacritics and case (literal Indic queries only)
         #[arg(long)]
@@ -289,7 +286,7 @@ enum Commands {
     },
     /// Fetch local texts by ID prefix, or up to ten IDs with per-ID locations.
     #[command(
-        after_help = "ROUTING: T/X/B… -> cbeta; DN/MN/SN/AN/KN -> tipitaka; SZ/SZW -> shinzen; SKZ/SKZW -> shoku-shinzen; RS: -> research. Use --source for other local corpora.
+        after_help = "ROUTING: T/X/B… -> cbeta; DN/MN/SN/AN/KN -> tipitaka; SZ/SZW -> shinzen; SKZ/SKZW -> shoku-shinzen; KDZ/KDZW -> kobo-zenshu; KDT/KDTW -> teihon-kobo-zenshu; RS: -> research. Use --source for other local corpora.
 LOCATIONS: ID@lb or ID:line.
 SINGLE-ID FLAGS: --lb, --line-number, --context-before, --context-after, --max-chars, --start-char, --text, --json (see the corpus fetch help for details).
 EXAMPLES:
@@ -858,305 +855,137 @@ EXAMPLES:
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         json: bool,
     },
-    /// Search 真言宗全書 SHINZEN page titles by fuzzy matching (index-based, offline).
+    /// Search SHINZEN 真言宗全書 by work title, author, or volume/page label (offline).
     ///
     /// Related: shinzen-fetch, shinzen-search
     #[command(after_help = "EXAMPLES:\n  buddha shinzen-title-search --query \"第09巻\" --json")]
-    ShinzenTitleSearch {
-        /// Query string
-        #[arg(long)]
-        query: String,
-        /// Max results
-        #[arg(long, default_value_t = 10, aliases = ["max-results", "rows"])]
-        limit: usize,
-        /// Output JSON
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        json: bool,
-    },
-    /// Fetch SHINZEN text by page ID or title query.
+    ShinzenTitleSearch(cmd::print_corpus::TitleSearchArgs),
+    /// Fetch SHINZEN 真言宗全書 text by page ID, work ID or title query.
     ///
     /// Related: shinzen-title-search, shinzen-search
     #[command(
         after_help = "EXAMPLES:\n  buddha shinzen-fetch --id SZ09p0243 --line-number 19 --json"
     )]
-    ShinzenFetch {
-        /// Page id (e.g., SZ09p0243)
-        #[arg(long)]
-        id: Option<String>,
-        /// Alternative: search query to pick best page-title match
-        #[arg(long)]
-        query: Option<String>,
-        /// Output format: plain or tei
-        #[arg(long)]
-        format: Option<String>,
-        /// Return full text (no slicing)
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        full: bool,
-        /// Highlight string/regex pattern
-        #[arg(long)]
-        highlight: Option<String>,
-        /// Interpret highlight as regex
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        highlight_regex: bool,
-        /// Highlight prefix
-        #[arg(long)]
-        highlight_prefix: Option<String>,
-        /// Highlight suffix
-        #[arg(long)]
-        highlight_suffix: Option<String>,
-        /// Pagination: start char (inclusive)
-        #[arg(long)]
-        start_char: Option<usize>,
-        /// Pagination: end char (exclusive)
-        #[arg(long)]
-        end_char: Option<usize>,
-        /// Pagination: max chars
-        #[arg(long)]
-        max_chars: Option<usize>,
-        /// Pagination: page index
-        #[arg(long)]
-        page: Option<usize>,
-        /// Pagination: page size
-        #[arg(long)]
-        page_size: Option<usize>,
-        /// Target SHINZEN lb n line number for context extraction
-        #[arg(long)]
-        line_number: Option<usize>,
-        /// Number of lines before target line (default: 2)
-        #[arg(long, default_value_t = 2)]
-        context_before: usize,
-        /// Number of lines after target line (default: 5)
-        #[arg(long, default_value_t = 5)]
-        context_after: usize,
-        /// Number of lines before/after target line (deprecated, use context_before/context_after)
-        #[arg(long)]
-        context_lines: Option<usize>,
-        /// Output JSON
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        json: bool,
-    },
-    /// Search SHINZEN corpus by regex over extracted line text (offline full-text search).
+    ShinzenFetch(cmd::print_corpus::FetchArgs),
+    /// Search SHINZEN 真言宗全書 by phrase or regex over extracted line text (offline full-text search).
     ///
     /// Related: shinzen-title-search, shinzen-fetch
     #[command(after_help = "EXAMPLES:\n  buddha shinzen-search --query \"法身偈\" --json")]
-    ShinzenSearch {
-        /// Query. Plain text (or `A|B`) is a phrase that ignores okurigana, return marks,
-        /// punctuation, line breaks and CJK variants (白文 such as 六大無礙常瑜伽 works);
-        /// text with other regex syntax is a regex over each extracted line.
-        #[arg(long)]
-        query: String,
-        /// Maximum number of files to return
-        #[arg(long, default_value_t = 20, aliases = ["limit", "rows"])]
-        max_results: usize,
-        /// Number of matching files to skip in the sorted results
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        /// Maximum matches per file
-        #[arg(long, default_value_t = 5)]
-        max_matches_per_file: usize,
-        /// Output JSON
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        json: bool,
-    },
+    ShinzenSearch(cmd::print_corpus::SearchArgs),
     /// SHINZEN summarize/context pipeline.
     #[command(after_help = "EXAMPLES:\n  buddha shinzen-pipeline --query \"法身偈\" --json")]
-    ShinzenPipeline {
-        /// Query string (regular expression)
-        #[arg(long)]
-        query: String,
-        /// Maximum number of files to return
-        #[arg(long, default_value_t = 10, aliases = ["limit", "rows"])]
-        max_results: usize,
-        /// Number of matching files to skip in the sorted results
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        /// Maximum matches per file
-        #[arg(long, default_value_t = 3)]
-        max_matches_per_file: usize,
-        /// Output JSON
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        json: bool,
-    },
-    /// Search precomputed SHINZEN work catalog (title/author/range).
+    ShinzenPipeline(cmd::print_corpus::PipelineArgs),
+    /// Search the SHINZEN work catalog (title/author/range).
     ///
-    /// Related: shinzen-work-catalog-index, shinzen-fetch, shinzen-search
+    /// Related: shinzen-fetch, shinzen-search
     #[command(
-        after_help = "EXAMPLES:\n  buddha shinzen-work-catalog --query \"即身成佛\" --json\n  buddha shinzen-work-catalog --volume 13"
+        after_help = "EXAMPLES:\n  buddha shinzen-work-catalog --query \"法身偈\" --json\n  buddha shinzen-work-catalog --volume 1"
     )]
-    ShinzenWorkCatalog {
-        /// Optional title/author query
-        #[arg(long)]
-        query: Option<String>,
-        /// Optional SHINZEN volume number
-        #[arg(long)]
-        volume: Option<String>,
-        /// Max results
-        #[arg(long, default_value_t = 20, aliases = ["max-results", "rows"])]
-        limit: usize,
-        /// Output JSON
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        json: bool,
-    },
-    /// Search 続真言宗全書 SHOKU_SHINZEN page titles by fuzzy matching (index-based, offline).
+    ShinzenWorkCatalog(cmd::print_corpus::WorkCatalogArgs),
+    /// List image-verified OCR corrections (校訂) for SHINZEN.
+    ShinzenCorrections(cmd::print_corpus::CorrectionsArgs),
+    /// Search SHOKU_SHINZEN 続真言宗全書 by work title, author, or volume/page label (offline).
     ///
     /// Related: shoku-shinzen-fetch, shoku-shinzen-search
     #[command(
         after_help = "EXAMPLES:\n  buddha shoku-shinzen-title-search --query \"第09巻\" --json"
     )]
-    ShokuShinzenTitleSearch {
-        /// Query string
-        #[arg(long)]
-        query: String,
-        /// Max results
-        #[arg(long, default_value_t = 10, aliases = ["max-results", "rows"])]
-        limit: usize,
-        /// Output JSON
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        json: bool,
-    },
-    /// Fetch SHOKU_SHINZEN text by page ID or title query.
+    ShokuShinzenTitleSearch(cmd::print_corpus::TitleSearchArgs),
+    /// Fetch SHOKU_SHINZEN 続真言宗全書 text by page ID, work ID or title query.
     ///
     /// Related: shoku-shinzen-title-search, shoku-shinzen-search
     #[command(
         after_help = "EXAMPLES:\n  buddha shoku-shinzen-fetch --id SKZ09p0243 --line-number 19 --json"
     )]
-    ShokuShinzenFetch {
-        /// Page id (e.g., SKZ09p0243)
-        #[arg(long)]
-        id: Option<String>,
-        /// Alternative: search query to pick best page-title match
-        #[arg(long)]
-        query: Option<String>,
-        /// Output format: plain or tei
-        #[arg(long)]
-        format: Option<String>,
-        /// Return full text (no slicing)
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        full: bool,
-        /// Highlight string/regex pattern
-        #[arg(long)]
-        highlight: Option<String>,
-        /// Interpret highlight as regex
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        highlight_regex: bool,
-        /// Highlight prefix
-        #[arg(long)]
-        highlight_prefix: Option<String>,
-        /// Highlight suffix
-        #[arg(long)]
-        highlight_suffix: Option<String>,
-        /// Pagination: start char (inclusive)
-        #[arg(long)]
-        start_char: Option<usize>,
-        /// Pagination: end char (exclusive)
-        #[arg(long)]
-        end_char: Option<usize>,
-        /// Pagination: max chars
-        #[arg(long)]
-        max_chars: Option<usize>,
-        /// Pagination: page index
-        #[arg(long)]
-        page: Option<usize>,
-        /// Pagination: page size
-        #[arg(long)]
-        page_size: Option<usize>,
-        /// Target lb n line number
-        #[arg(long)]
-        line_number: Option<usize>,
-        /// Number of lines before target line (default: 2)
-        #[arg(long, default_value_t = 2)]
-        context_before: usize,
-        /// Number of lines after target line (default: 5)
-        #[arg(long, default_value_t = 5)]
-        context_after: usize,
-        /// Number of lines before/after target line (deprecated)
-        #[arg(long)]
-        context_lines: Option<usize>,
-        /// Output JSON
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        json: bool,
-    },
-    /// Search SHOKU_SHINZEN corpus by regex over extracted line text.
+    ShokuShinzenFetch(cmd::print_corpus::FetchArgs),
+    /// Search SHOKU_SHINZEN 続真言宗全書 by phrase or regex over extracted line text (offline full-text search).
     ///
     /// Related: shoku-shinzen-title-search, shoku-shinzen-fetch
     #[command(after_help = "EXAMPLES:\n  buddha shoku-shinzen-search --query \"護摩\" --json")]
-    ShokuShinzenSearch {
-        /// Query. Plain text (or `A|B`) is a phrase that ignores okurigana, return marks,
-        /// punctuation, line breaks and CJK variants (白文 such as 六大無礙常瑜伽 works);
-        /// text with other regex syntax is a regex over each extracted line.
-        #[arg(long)]
-        query: String,
-        /// Maximum number of files to return
-        #[arg(long, default_value_t = 20, aliases = ["limit", "rows"])]
-        max_results: usize,
-        /// Number of matching files to skip in the sorted results
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        /// Maximum matches per file
-        #[arg(long, default_value_t = 5)]
-        max_matches_per_file: usize,
-        /// Output JSON
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        json: bool,
-    },
+    ShokuShinzenSearch(cmd::print_corpus::SearchArgs),
     /// SHOKU_SHINZEN summarize/context pipeline.
     #[command(after_help = "EXAMPLES:\n  buddha shoku-shinzen-pipeline --query \"護摩\" --json")]
-    ShokuShinzenPipeline {
-        /// Query string (regular expression)
-        #[arg(long)]
-        query: String,
-        /// Maximum number of files to return
-        #[arg(long, default_value_t = 10, aliases = ["limit", "rows"])]
-        max_results: usize,
-        /// Number of matching files to skip in the sorted results
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        /// Maximum matches per file
-        #[arg(long, default_value_t = 3)]
-        max_matches_per_file: usize,
-        /// Output JSON
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        json: bool,
-    },
-    /// Build SHOKU_SHINZEN index under ~/.buddha/cache/shoku-shinzen-index.json
-    ShokuShinzenIndex {
-        /// Root directory of SHOKU_SHINZEN kunten TEI XML files (default ~/.buddha/SHOKU_SHINZEN/kunten_tei_xml)
-        #[arg(long)]
-        root: Option<PathBuf>,
-        /// Output path (default ~/.buddha/cache/shoku-shinzen-index.json)
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-    /// Search precomputed SHOKU_SHINZEN work catalog (title/author/range).
+    ShokuShinzenPipeline(cmd::print_corpus::PipelineArgs),
+    /// Search the SHOKU_SHINZEN work catalog (title/author/range).
+    ///
+    /// Related: shoku-shinzen-fetch, shoku-shinzen-search
     #[command(
-        after_help = "EXAMPLES:\n  buddha shoku-shinzen-work-catalog --query \"護摩\" --json\n  buddha shoku-shinzen-work-catalog --volume 13"
+        after_help = "EXAMPLES:\n  buddha shoku-shinzen-work-catalog --query \"護摩\" --json\n  buddha shoku-shinzen-work-catalog --volume 1"
     )]
-    ShokuShinzenWorkCatalog {
-        /// Optional title/author query
-        #[arg(long)]
-        query: Option<String>,
-        /// Optional SHOKU_SHINZEN volume number
-        #[arg(long)]
-        volume: Option<String>,
-        /// Max results
-        #[arg(long, default_value_t = 20, aliases = ["max-results", "rows"])]
-        limit: usize,
-        /// Output JSON
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        json: bool,
-    },
-    /// List OCR corrections (校訂) for SHOKU_SHINZEN.
-    ShokuShinzenCorrections {
-        /// Output JSON
-        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
-        json: bool,
-    },
-    /// Build SHOKU_SHINZEN work catalog under ~/.buddha/cache/shoku-shinzen-work-catalog.json
-    ShokuShinzenWorkCatalogIndex {
-        /// Root directory of SHOKU_SHINZEN kunten TEI XML files (default ~/.buddha/SHOKU_SHINZEN/kunten_tei_xml)
+    ShokuShinzenWorkCatalog(cmd::print_corpus::WorkCatalogArgs),
+    /// List image-verified OCR corrections (校訂) for SHOKU_SHINZEN.
+    ShokuShinzenCorrections(cmd::print_corpus::CorrectionsArgs),
+    /// Search KOBO_ZENSHU 弘法大師全集（増補三版） by work title, author, or volume/page label (offline).
+    ///
+    /// Related: kobo-zenshu-fetch, kobo-zenshu-search
+    #[command(
+        after_help = "EXAMPLES:\n  buddha kobo-zenshu-title-search --query \"第09巻\" --json"
+    )]
+    KoboZenshuTitleSearch(cmd::print_corpus::TitleSearchArgs),
+    /// Fetch KOBO_ZENSHU 弘法大師全集（増補三版） text by page ID, work ID or title query.
+    ///
+    /// Related: kobo-zenshu-title-search, kobo-zenshu-search
+    #[command(
+        after_help = "EXAMPLES:\n  buddha kobo-zenshu-fetch --id KDZ03p0060 --line-number 19 --json"
+    )]
+    KoboZenshuFetch(cmd::print_corpus::FetchArgs),
+    /// Search KOBO_ZENSHU 弘法大師全集（増補三版） by phrase or regex over extracted line text (offline full-text search).
+    ///
+    /// Related: kobo-zenshu-title-search, kobo-zenshu-fetch
+    #[command(after_help = "EXAMPLES:\n  buddha kobo-zenshu-search --query \"三昧耶戒\" --json")]
+    KoboZenshuSearch(cmd::print_corpus::SearchArgs),
+    /// KOBO_ZENSHU summarize/context pipeline.
+    #[command(after_help = "EXAMPLES:\n  buddha kobo-zenshu-pipeline --query \"三昧耶戒\" --json")]
+    KoboZenshuPipeline(cmd::print_corpus::PipelineArgs),
+    /// Search the KOBO_ZENSHU work catalog (title/author/range).
+    ///
+    /// Related: kobo-zenshu-fetch, kobo-zenshu-search
+    #[command(
+        after_help = "EXAMPLES:\n  buddha kobo-zenshu-work-catalog --query \"三昧耶戒\" --json\n  buddha kobo-zenshu-work-catalog --volume 1"
+    )]
+    KoboZenshuWorkCatalog(cmd::print_corpus::WorkCatalogArgs),
+    /// List image-verified OCR corrections (校訂) for KOBO_ZENSHU.
+    KoboZenshuCorrections(cmd::print_corpus::CorrectionsArgs),
+    /// Search TEIHON_KOBO_ZENSHU 定本弘法大師全集 by work title, author, or volume/page label (offline).
+    ///
+    /// Related: teihon-kobo-zenshu-fetch, teihon-kobo-zenshu-search
+    #[command(
+        after_help = "EXAMPLES:\n  buddha teihon-kobo-zenshu-title-search --query \"第09巻\" --json"
+    )]
+    TeihonKoboZenshuTitleSearch(cmd::print_corpus::TitleSearchArgs),
+    /// Fetch TEIHON_KOBO_ZENSHU 定本弘法大師全集 text by page ID, work ID or title query.
+    ///
+    /// Related: teihon-kobo-zenshu-title-search, teihon-kobo-zenshu-search
+    #[command(
+        after_help = "EXAMPLES:\n  buddha teihon-kobo-zenshu-fetch --id KDT02p0060 --line-number 19 --json"
+    )]
+    TeihonKoboZenshuFetch(cmd::print_corpus::FetchArgs),
+    /// Search TEIHON_KOBO_ZENSHU 定本弘法大師全集 by phrase or regex over extracted line text (offline full-text search).
+    ///
+    /// Related: teihon-kobo-zenshu-title-search, teihon-kobo-zenshu-fetch
+    #[command(
+        after_help = "EXAMPLES:\n  buddha teihon-kobo-zenshu-search --query \"三昧耶戒\" --json"
+    )]
+    TeihonKoboZenshuSearch(cmd::print_corpus::SearchArgs),
+    /// TEIHON_KOBO_ZENSHU summarize/context pipeline.
+    #[command(
+        after_help = "EXAMPLES:\n  buddha teihon-kobo-zenshu-pipeline --query \"三昧耶戒\" --json"
+    )]
+    TeihonKoboZenshuPipeline(cmd::print_corpus::PipelineArgs),
+    /// Search the TEIHON_KOBO_ZENSHU work catalog (title/author/range).
+    ///
+    /// Related: teihon-kobo-zenshu-fetch, teihon-kobo-zenshu-search
+    #[command(
+        after_help = "EXAMPLES:\n  buddha teihon-kobo-zenshu-work-catalog --query \"三昧耶戒\" --json\n  buddha teihon-kobo-zenshu-work-catalog --volume 1"
+    )]
+    TeihonKoboZenshuWorkCatalog(cmd::print_corpus::WorkCatalogArgs),
+    /// List image-verified OCR corrections (校訂) for TEIHON_KOBO_ZENSHU.
+    TeihonKoboZenshuCorrections(cmd::print_corpus::CorrectionsArgs),
+    /// Kept for older scripts: titles and pages are read from catalog/*.tsv, so no index is needed.
+    #[command(hide = true, alias = "shoku-shinzen-work-catalog-index")]
+    ShokuShinzenIndex {
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Output path (default ~/.buddha/cache/shoku-shinzen-work-catalog.json)
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -1316,7 +1145,7 @@ EXAMPLES:
         #[arg(long)]
         query: String,
         /// Corpora to search (default: all). Comma-separated.
-        #[arg(long, value_delimiter = ',', value_parser = ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "research"])]
+        #[arg(long, value_delimiter = ',', value_parser = ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "kobo_zenshu", "teihon_kobo_zenshu", "research"])]
         sources: Vec<String>,
         /// Max candidates per source
         #[arg(long, default_value_t = 5)]
@@ -1325,7 +1154,7 @@ EXAMPLES:
         #[arg(long, default_value_t = 10, aliases = ["max-results", "rows"])]
         limit: usize,
         /// Prefer this source (slight score boost)
-        #[arg(long, value_parser = ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "research"])]
+        #[arg(long, value_parser = ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "kobo_zenshu", "teihon_kobo_zenshu", "research"])]
         prefer_source: Option<String>,
         /// Minimum score threshold (0.0–1.0)
         #[arg(long, default_value_t = 0.1)]
@@ -1845,39 +1674,29 @@ EXAMPLES:
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Build SHINZEN index under ~/.buddha/cache/shinzen-index.json
+    /// Kept for older scripts: titles and pages are read from catalog/*.tsv, so no index is needed.
+    #[command(hide = true, alias = "shinzen-work-catalog-index")]
     ShinzenIndex {
-        /// Root directory of SHINZEN kunten TEI XML files (default ~/.buddha/SHINZEN/kunten_tei_xml)
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Output path (default ~/.buddha/cache/shinzen-index.json)
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-    /// Build SHINZEN work catalog under ~/.buddha/cache/shinzen-work-catalog.json
-    ShinzenWorkCatalogIndex {
-        /// Root directory of SHINZEN kunten TEI XML files (default ~/.buddha/SHINZEN/kunten_tei_xml)
-        #[arg(long)]
-        root: Option<PathBuf>,
-        /// Output path (default ~/.buddha/cache/shinzen-work-catalog.json)
         #[arg(long)]
         out: Option<PathBuf>,
     },
     /// Rebuild search indexes (deletes cache JSON first)
     IndexRebuild {
-        /// Source to rebuild: cbeta | tipitaka | sarit | muktabodha | shinzen | research | all
+        /// Source to rebuild: cbeta | tipitaka | sarit | muktabodha | shinzen | shoku_shinzen | kobo_zenshu | teihon_kobo_zenshu | research | all
         #[arg(long, default_value = "all")]
         source: String,
     },
     /// Build memory-mapped Bloom filter search accelerators under ~/.buddha/cache/*-bloom.bin
     BloomRebuild {
-        /// Source to build: cbeta | tipitaka | gretil | sarit | muktabodha | shinzen | shoku_shinzen | research | all
+        /// Source to build: cbeta | tipitaka | gretil | sarit | muktabodha | shinzen | shoku_shinzen | kobo_zenshu | teihon_kobo_zenshu | research | all
         #[arg(long, default_value = "all")]
         source: String,
     },
     /// Build PHOTON hierarchical inverted posting indexes (*-inv.bin) and pre-normalized streams (*-norm.bin)
     PhotonRebuild {
-        /// Source to build: cbeta | tipitaka | gretil | sarit | muktabodha | shinzen | shoku_shinzen | research | all
+        /// Source to build: cbeta | tipitaka | gretil | sarit | muktabodha | shinzen | shoku_shinzen | kobo_zenshu | teihon_kobo_zenshu | research | all
         #[arg(long, default_value = "all")]
         source: String,
     },
@@ -1990,6 +1809,8 @@ fn doctor_warnings(base: &Path) -> Vec<serde_json::Value> {
         "MUKTABODHA",
         "SHINZEN",
         "SHOKU_SHINZEN",
+        "KOBO_ZENSHU",
+        "TEIHON_KOBO_ZENSHU",
         "cache",
         "bin",
     ];
@@ -2114,6 +1935,46 @@ fn main() {
     std::process::exit(code);
 }
 
+impl Commands {
+    /// 活字叢書の命令なら、叢書と操作に分ける。
+    fn print_corpus(
+        &self,
+    ) -> Option<(
+        &'static buddha_core::print_corpus::PrintCorpus,
+        cmd::print_corpus::PrintCommand<'_>,
+    )> {
+        use buddha_core::print_corpus::{KOBO_ZENSHU, SHINZEN, SHOKU_SHINZEN, TEIHON_KOBO_ZENSHU};
+        use cmd::print_corpus::PrintCommand as P;
+        Some(match self {
+            Commands::ShinzenTitleSearch(a) => (&SHINZEN, P::TitleSearch(a)),
+            Commands::ShinzenFetch(a) => (&SHINZEN, P::Fetch(a)),
+            Commands::ShinzenSearch(a) => (&SHINZEN, P::Search(a)),
+            Commands::ShinzenPipeline(a) => (&SHINZEN, P::Pipeline(a)),
+            Commands::ShinzenWorkCatalog(a) => (&SHINZEN, P::WorkCatalog(a)),
+            Commands::ShinzenCorrections(a) => (&SHINZEN, P::Corrections(a)),
+            Commands::ShokuShinzenTitleSearch(a) => (&SHOKU_SHINZEN, P::TitleSearch(a)),
+            Commands::ShokuShinzenFetch(a) => (&SHOKU_SHINZEN, P::Fetch(a)),
+            Commands::ShokuShinzenSearch(a) => (&SHOKU_SHINZEN, P::Search(a)),
+            Commands::ShokuShinzenPipeline(a) => (&SHOKU_SHINZEN, P::Pipeline(a)),
+            Commands::ShokuShinzenWorkCatalog(a) => (&SHOKU_SHINZEN, P::WorkCatalog(a)),
+            Commands::ShokuShinzenCorrections(a) => (&SHOKU_SHINZEN, P::Corrections(a)),
+            Commands::KoboZenshuTitleSearch(a) => (&KOBO_ZENSHU, P::TitleSearch(a)),
+            Commands::KoboZenshuFetch(a) => (&KOBO_ZENSHU, P::Fetch(a)),
+            Commands::KoboZenshuSearch(a) => (&KOBO_ZENSHU, P::Search(a)),
+            Commands::KoboZenshuPipeline(a) => (&KOBO_ZENSHU, P::Pipeline(a)),
+            Commands::KoboZenshuWorkCatalog(a) => (&KOBO_ZENSHU, P::WorkCatalog(a)),
+            Commands::KoboZenshuCorrections(a) => (&KOBO_ZENSHU, P::Corrections(a)),
+            Commands::TeihonKoboZenshuTitleSearch(a) => (&TEIHON_KOBO_ZENSHU, P::TitleSearch(a)),
+            Commands::TeihonKoboZenshuFetch(a) => (&TEIHON_KOBO_ZENSHU, P::Fetch(a)),
+            Commands::TeihonKoboZenshuSearch(a) => (&TEIHON_KOBO_ZENSHU, P::Search(a)),
+            Commands::TeihonKoboZenshuPipeline(a) => (&TEIHON_KOBO_ZENSHU, P::Pipeline(a)),
+            Commands::TeihonKoboZenshuWorkCatalog(a) => (&TEIHON_KOBO_ZENSHU, P::WorkCatalog(a)),
+            Commands::TeihonKoboZenshuCorrections(a) => (&TEIHON_KOBO_ZENSHU, P::Corrections(a)),
+            _ => return None,
+        })
+    }
+}
+
 /// Fetch subcommand for an ID by its prefix (used by `buddha fetch <ID>`).
 fn fetch_command_for_id(id: &str) -> Option<&'static str> {
     match buddha_core::detect_source(id)? {
@@ -2121,6 +1982,8 @@ fn fetch_command_for_id(id: &str) -> Option<&'static str> {
         "tipitaka" => Some("tipitaka-fetch"),
         "shinzen" => Some("shinzen-fetch"),
         "shoku_shinzen" => Some("shoku-shinzen-fetch"),
+        "kobo_zenshu" => Some("kobo-zenshu-fetch"),
+        "teihon_kobo_zenshu" => Some("teihon-kobo-zenshu-fetch"),
         "gretil" => Some("gretil-fetch"),
         "jozen" => Some("jozen-fetch"),
         "sat" => Some("sat-fetch"),
@@ -2247,6 +2110,8 @@ fn normalize_argv(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> 
                 | "tipitaka-fetch"
                 | "shinzen-fetch"
                 | "shoku-shinzen-fetch"
+                | "kobo-zenshu-fetch"
+                | "teihon-kobo-zenshu-fetch"
                 | "tibetan-fetch"
                 | "sati-fetch"
                 | "outline"
@@ -2310,10 +2175,11 @@ fn run_cli() -> i32 {
         | Commands::GretilSearch { query, .. }
         | Commands::SaritSearch { query, .. }
         | Commands::MuktabodhaSearch { query, .. }
-        | Commands::ResearchSearch { query, .. }
-        | Commands::ShinzenSearch { query, .. }
-        | Commands::ShokuShinzenSearch { query, .. } => Some(query.as_str()),
-        _ => None,
+        | Commands::ResearchSearch { query, .. } => Some(query.as_str()),
+        other => match other.print_corpus() {
+            Some((_, cmd::print_corpus::PrintCommand::Search(a))) => Some(a.query.as_str()),
+            _ => None,
+        },
     };
     if let Some(query) = regex_query.filter(|q| buddha_core::text_utils::looks_like_user_regex(q)) {
         if let Err(error) = regex::Regex::new(query) {
@@ -2437,32 +2303,6 @@ fn run_cli() -> i32 {
             max_matches_per_file: *max_matches_per_file,
             json: should_output_json(global_json, *json),
         }),
-        Commands::ShinzenSearch {
-            query,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => Some(cmd::daemon::DaemonQuery::ShinzenSearch {
-            query: query.clone(),
-            max_results: *max_results,
-            offset: *offset,
-            max_matches_per_file: *max_matches_per_file,
-            json: should_output_json(global_json, *json),
-        }),
-        Commands::ShokuShinzenSearch {
-            query,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => Some(cmd::daemon::DaemonQuery::ShokuShinzenSearch {
-            query: query.clone(),
-            max_results: *max_results,
-            offset: *offset,
-            max_matches_per_file: *max_matches_per_file,
-            json: should_output_json(global_json, *json),
-        }),
         Commands::Search {
             query,
             source,
@@ -2549,7 +2389,19 @@ fn run_cli() -> i32 {
             include_notes: *include_notes,
             json: should_output_json(global_json, false),
         }),
-        _ => None,
+        other => match other.print_corpus() {
+            Some((corpus, cmd::print_corpus::PrintCommand::Search(a))) => {
+                Some(cmd::daemon::DaemonQuery::PrintSearch {
+                    source: corpus.source.to_string(),
+                    query: a.query.clone(),
+                    max_results: a.max_results,
+                    offset: a.offset,
+                    max_matches_per_file: a.max_matches_per_file,
+                    json: should_output_json(global_json, a.json),
+                })
+            }
+            _ => None,
+        },
     };
     if let Some(dq) = daemon_query {
         if let Some((exit_code, stdout, stderr)) = cmd::daemon::try_forward(dq) {
@@ -2586,17 +2438,9 @@ fn run_cli() -> i32 {
         Commands::ResearchTitleSearch { .. }
         | Commands::ResearchFetch { .. }
         | Commands::ResearchSearch { .. } => Some(("Research", research_root())),
-        Commands::ShinzenTitleSearch { .. }
-        | Commands::ShinzenFetch { .. }
-        | Commands::ShinzenSearch { .. }
-        | Commands::ShinzenPipeline { .. } => Some(("SHINZEN", shinzen_kunten_tei_root())),
-        Commands::ShokuShinzenTitleSearch { .. }
-        | Commands::ShokuShinzenFetch { .. }
-        | Commands::ShokuShinzenSearch { .. }
-        | Commands::ShokuShinzenPipeline { .. } => {
-            Some(("SHOKU_SHINZEN", shoku_shinzen_kunten_tei_root()))
-        }
-        _ => None,
+        other => other
+            .print_corpus()
+            .map(|(corpus, _)| (corpus.label, corpus.tei_root())),
     };
 
     let result: anyhow::Result<()> = (|| {
@@ -2607,6 +2451,11 @@ fn run_cli() -> i32 {
                     name
                 );
             }
+        }
+        if let Some((corpus, command)) = cli.command.print_corpus() {
+            return cmd::print_corpus::run(corpus, command, |json| {
+                should_output_json(cli.json, json)
+            });
         }
         match cli.command {
             Commands::Search {
@@ -3253,203 +3102,13 @@ fn run_cli() -> i32 {
                     should_output_json(global_json, json),
                 )?;
             }
-            Commands::ShinzenTitleSearch { query, limit, json } => {
-                cmd_shinzen::shinzen_title_search(
-                    &query,
-                    limit,
-                    should_output_json(global_json, json),
-                )?;
-            }
-            Commands::ShinzenFetch {
-                id,
-                query,
-                format,
-                full,
-                highlight,
-                highlight_regex,
-                highlight_prefix,
-                highlight_suffix,
-                start_char,
-                end_char,
-                max_chars,
-                page,
-                page_size,
-                line_number,
-                context_before,
-                context_after,
-                context_lines,
-                json,
-            } => {
-                let tmp = Commands::ShinzenFetch {
-                    id,
-                    query,
-                    format,
-                    full,
-                    highlight,
-                    highlight_regex,
-                    highlight_prefix,
-                    highlight_suffix,
-                    start_char,
-                    end_char,
-                    max_chars,
-                    page,
-                    page_size,
-                    line_number,
-                    context_before,
-                    context_after,
-                    context_lines,
-                    json: should_output_json(global_json, json),
-                };
-                cmd_shinzen::shinzen_fetch(&tmp)?;
-            }
-            Commands::ShinzenSearch {
-                query,
-                max_results,
-                offset,
-                max_matches_per_file,
-                json,
-            } => {
-                cmd_shinzen::shinzen_search(
-                    &query,
-                    max_results,
-                    offset,
-                    max_matches_per_file,
-                    should_output_json(global_json, json),
-                )?;
-            }
-            Commands::ShinzenPipeline {
-                query,
-                max_results,
-                offset,
-                max_matches_per_file,
-                json,
-            } => {
-                cmd_shinzen::shinzen_pipeline(
-                    &query,
-                    max_results,
-                    offset,
-                    max_matches_per_file,
-                    should_output_json(global_json, json),
-                )?;
-            }
-            Commands::ShokuShinzenTitleSearch { query, limit, json } => {
-                cmd_shoku_shinzen::shoku_shinzen_title_search(
-                    &query,
-                    limit,
-                    should_output_json(global_json, json),
-                )?;
-            }
-            Commands::ShokuShinzenFetch {
-                id,
-                query,
-                format,
-                full,
-                highlight,
-                highlight_regex,
-                highlight_prefix,
-                highlight_suffix,
-                start_char,
-                end_char,
-                max_chars,
-                page,
-                page_size,
-                line_number,
-                context_before,
-                context_after,
-                context_lines,
-                json,
-            } => {
-                let tmp = Commands::ShokuShinzenFetch {
-                    id,
-                    query,
-                    format,
-                    full,
-                    highlight,
-                    highlight_regex,
-                    highlight_prefix,
-                    highlight_suffix,
-                    start_char,
-                    end_char,
-                    max_chars,
-                    page,
-                    page_size,
-                    line_number,
-                    context_before,
-                    context_after,
-                    context_lines,
-                    json: should_output_json(global_json, json),
-                };
-                cmd_shoku_shinzen::shoku_shinzen_fetch(&tmp)?;
-            }
-            Commands::ShokuShinzenSearch {
-                query,
-                max_results,
-                offset,
-                max_matches_per_file,
-                json,
-            } => {
-                cmd_shoku_shinzen::shoku_shinzen_search(
-                    &query,
-                    max_results,
-                    offset,
-                    max_matches_per_file,
-                    should_output_json(global_json, json),
-                )?;
-            }
-            Commands::ShokuShinzenPipeline {
-                query,
-                max_results,
-                offset,
-                max_matches_per_file,
-                json,
-            } => {
-                cmd_shoku_shinzen::shoku_shinzen_pipeline(
-                    &query,
-                    max_results,
-                    offset,
-                    max_matches_per_file,
-                    should_output_json(global_json, json),
-                )?;
-            }
             Commands::ShokuShinzenIndex { root, out } => {
-                cmd_shoku_shinzen::shoku_shinzen_index(root, out)?;
-            }
-            Commands::ShokuShinzenWorkCatalog {
-                query,
-                volume,
-                limit,
-                json,
-            } => {
-                cmd_shoku_shinzen::shoku_shinzen_work_catalog(
-                    query.as_deref(),
-                    volume.as_deref(),
-                    limit,
-                    should_output_json(global_json, json),
+                cmd::print_corpus::legacy_index(
+                    &buddha_core::print_corpus::SHOKU_SHINZEN,
+                    root,
+                    out,
                 )?;
             }
-            Commands::ShokuShinzenWorkCatalogIndex { root, out } => {
-                cmd_shoku_shinzen::shoku_shinzen_work_catalog_index(root, out)?;
-            }
-            Commands::ShokuShinzenCorrections { json } => {
-                cmd_shoku_shinzen::shoku_shinzen_corrections(should_output_json(
-                    global_json,
-                    json,
-                ))?;
-            }
-            Commands::ShinzenWorkCatalog {
-                query,
-                volume,
-                limit,
-                json,
-            } => {
-                cmd_shinzen::shinzen_work_catalog(
-                    query.as_deref(),
-                    volume.as_deref(),
-                    limit,
-                    should_output_json(global_json, json),
-                )?;
-            }
-
             Commands::SatSearch {
                 query,
                 rows,
@@ -3681,27 +3340,7 @@ fn run_cli() -> i32 {
                 );
             }
             Commands::ShinzenIndex { root, out } => {
-                if !shinzen_library_available() && root.is_none() {
-                    cmd_shinzen::print_shinzen_missing(should_output_json(global_json, true))?;
-                    return Ok(());
-                }
-                let base = root.unwrap_or_else(shinzen_kunten_tei_root);
-                let entries = build_shinzen_index(&base);
-                let outp = out.unwrap_or(default_buddha().join("cache").join("shinzen-index.json"));
-                if let Some(parent) = outp.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                write_index_entries_with_bin(&outp, &entries);
-                println!(
-                    "{}",
-                    serde_json::to_string(&IndexResult {
-                        count: entries.len(),
-                        out: outp.to_string_lossy().as_ref()
-                    })?
-                );
-            }
-            Commands::ShinzenWorkCatalogIndex { root, out } => {
-                cmd_shinzen::shinzen_work_catalog_index(root, out)?;
+                cmd::print_corpus::legacy_index(&buddha_core::print_corpus::SHINZEN, root, out)?;
             }
             Commands::TipitakaTitleSearch { query, limit, json } => {
                 cmd_tipitaka::tipitaka_title_search(
@@ -3779,9 +3418,6 @@ fn run_cli() -> i32 {
                 if src == "muktabodha" || src == "all" {
                     let _ = fs::remove_file(cache.join("muktabodha-index.json"));
                 }
-                if src == "shinzen" || src == "all" {
-                    let _ = fs::remove_file(cache.join("shinzen-index.json"));
-                }
                 if src == "research" || src == "all" {
                     let _ = fs::remove_file(cache.join("research-index.json"));
                 }
@@ -3840,28 +3476,6 @@ fn run_cli() -> i32 {
                         eprintln!("[error] MUKTABODHA index rebuild failed");
                     }
                 }
-                if src == "shinzen" || src == "all" {
-                    if shinzen_library_available() {
-                        progress!("[rebuild] Running shinzen-index...");
-                        let cli_path = std::env::current_exe()?;
-                        let ok = run(
-                            cli_path.to_string_lossy().as_ref(),
-                            &["shinzen-index"],
-                            None,
-                        );
-                        if ok {
-                            rebuilt.push("shinzen");
-                            summary.insert("shinzen".to_string(), serde_json::json!("completed"));
-                        } else {
-                            eprintln!("[error] SHINZEN index rebuild failed");
-                        }
-                    } else {
-                        summary.insert(
-                            "shinzen".to_string(),
-                            serde_json::json!("skipped:not-installed"),
-                        );
-                    }
-                }
                 if src == "research" || src == "all" {
                     if research_root().is_dir() {
                         progress!("[rebuild] Running research-index...");
@@ -3895,6 +3509,8 @@ fn run_cli() -> i32 {
                         "muktabodha",
                         "shinzen",
                         "shoku_shinzen",
+                        "kobo_zenshu",
+                        "teihon_kobo_zenshu",
                         "research",
                     ]
                 } else {
@@ -3948,6 +3564,8 @@ fn run_cli() -> i32 {
                         "muktabodha",
                         "shinzen",
                         "shoku_shinzen",
+                        "kobo_zenshu",
+                        "teihon_kobo_zenshu",
                         "research",
                     ]
                 } else {
@@ -3987,6 +3605,8 @@ fn run_cli() -> i32 {
                         "muktabodha",
                         "shinzen",
                         "shoku_shinzen",
+                        "kobo_zenshu",
+                        "teihon_kobo_zenshu",
                         "research",
                     ]
                 } else {
@@ -4235,8 +3855,19 @@ fn run_cli() -> i32 {
                     ("gretil", gretil_root()),
                     ("sarit", sarit_root()),
                     ("muktabodha", muktabodha_root()),
-                    ("shinzen", shinzen_kunten_tei_root()),
-                    ("shoku_shinzen", shoku_shinzen_kunten_tei_root()),
+                    ("shinzen", buddha_core::print_corpus::SHINZEN.tei_root()),
+                    (
+                        "shoku_shinzen",
+                        buddha_core::print_corpus::SHOKU_SHINZEN.tei_root(),
+                    ),
+                    (
+                        "kobo_zenshu",
+                        buddha_core::print_corpus::KOBO_ZENSHU.tei_root(),
+                    ),
+                    (
+                        "teihon_kobo_zenshu",
+                        buddha_core::print_corpus::TEIHON_KOBO_ZENSHU.tei_root(),
+                    ),
                     ("research", research_root()),
                 ];
                 let ready = binaries
@@ -4339,7 +3970,7 @@ fn run_cli() -> i32 {
                         .iter()
                         .map(|name| base.join(name)),
                     );
-                    println!("SHINZEN, SHOKU_SHINZEN, and RESEARCH are preserved, including symlinks and their targets.");
+                    println!("SHINZEN, SHOKU_SHINZEN, KOBO_ZENSHU, TEIHON_KOBO_ZENSHU, and RESEARCH are preserved, including symlinks and their targets.");
                 }
                 for path in &targets {
                     if fs::symlink_metadata(path).is_ok() {
@@ -4359,6 +3990,31 @@ fn run_cli() -> i32 {
             Commands::Schema { command } => {
                 cmd_schema(command.as_deref());
             }
+            // 上の `print_corpus()` で済んでいる。
+            Commands::ShinzenTitleSearch(_)
+            | Commands::ShinzenFetch(_)
+            | Commands::ShinzenSearch(_)
+            | Commands::ShinzenPipeline(_)
+            | Commands::ShinzenWorkCatalog(_)
+            | Commands::ShinzenCorrections(_)
+            | Commands::ShokuShinzenTitleSearch(_)
+            | Commands::ShokuShinzenFetch(_)
+            | Commands::ShokuShinzenSearch(_)
+            | Commands::ShokuShinzenPipeline(_)
+            | Commands::ShokuShinzenWorkCatalog(_)
+            | Commands::ShokuShinzenCorrections(_)
+            | Commands::KoboZenshuTitleSearch(_)
+            | Commands::KoboZenshuFetch(_)
+            | Commands::KoboZenshuSearch(_)
+            | Commands::KoboZenshuPipeline(_)
+            | Commands::KoboZenshuWorkCatalog(_)
+            | Commands::KoboZenshuCorrections(_)
+            | Commands::TeihonKoboZenshuTitleSearch(_)
+            | Commands::TeihonKoboZenshuFetch(_)
+            | Commands::TeihonKoboZenshuSearch(_)
+            | Commands::TeihonKoboZenshuPipeline(_)
+            | Commands::TeihonKoboZenshuWorkCatalog(_)
+            | Commands::TeihonKoboZenshuCorrections(_) => unreachable!(),
         }
         Ok(())
     })();
@@ -4768,33 +4424,6 @@ pub(crate) fn load_or_build_sarit_index_cli() -> Vec<buddha_core::IndexEntry> {
     entries
 }
 
-pub(crate) fn load_or_build_shinzen_index_cli() -> Vec<buddha_core::IndexEntry> {
-    if !shinzen_library_available() {
-        return Vec::new();
-    }
-    let out = cache_dir().join("shinzen-index.json");
-    if let Some(v) = load_index_entries_fast(&out) {
-        let missing = v
-            .iter()
-            .take(10)
-            .filter(|e| !std::path::Path::new(&e.path).exists())
-            .count();
-        let lacks_ver = v.iter().take(10).any(|e| {
-            e.meta
-                .as_ref()
-                .and_then(|m| m.get("indexVersion"))
-                .map(|s| s.as_str() != "shinzen_index_v1")
-                .unwrap_or(true)
-        });
-        if !v.is_empty() && missing == 0 && !lacks_ver {
-            return v;
-        }
-    }
-    let entries = build_shinzen_index(&shinzen_kunten_tei_root());
-    write_index_entries_with_bin(&out, &entries);
-    entries
-}
-
 pub(crate) fn load_or_build_muktabodha_index_cli() -> Vec<buddha_core::IndexEntry> {
     let out = cache_dir().join("muktabodha-index.json");
     if let Some(v) = load_index_entries_fast(&out) {
@@ -4922,74 +4551,6 @@ pub(crate) fn resolve_sarit_path_cli(id: Option<&str>, query: Option<&str>) -> P
     } else if let Some(q) = query {
         let idx = load_or_build_sarit_index_cli();
         if let Some(hit) = best_match_gretil(&idx, q, 1).into_iter().next() {
-            return PathBuf::from(&hit.entry.path);
-        }
-    }
-    PathBuf::new()
-}
-
-pub(crate) fn resolve_shinzen_path_cli(id: Option<&str>, query: Option<&str>) -> PathBuf {
-    if let Some(id_str) = id {
-        if let Some(p) = resolve_shinzen_path_direct(id_str) {
-            return p;
-        }
-        let idx = load_or_build_shinzen_index_cli();
-        if let Some(p) = resolve_shinzen_by_id(&idx, id_str) {
-            return p;
-        }
-    }
-    if let Some(q) = query {
-        let idx = load_or_build_shinzen_index_cli();
-        if let Some(hit) = best_match(&idx, q, 1).into_iter().next() {
-            return PathBuf::from(&hit.entry.path);
-        }
-    }
-    PathBuf::new()
-}
-
-// ---------------------------------------------------------------------------
-// 続真言宗全書(SHOKU_SHINZEN)
-// ---------------------------------------------------------------------------
-pub(crate) fn load_or_build_shoku_shinzen_index_cli() -> Vec<buddha_core::IndexEntry> {
-    if !shoku_shinzen_library_available() {
-        return Vec::new();
-    }
-    let out = cache_dir().join("shoku-shinzen-index.json");
-    if let Some(v) = load_index_entries_fast(&out) {
-        let missing = v
-            .iter()
-            .take(10)
-            .filter(|e| !std::path::Path::new(&e.path).exists())
-            .count();
-        let lacks_ver = v.iter().take(10).any(|e| {
-            e.meta
-                .as_ref()
-                .and_then(|m| m.get("indexVersion"))
-                .map(|s| s.as_str() != "shoku_shinzen_index_v1")
-                .unwrap_or(true)
-        });
-        if !v.is_empty() && missing == 0 && !lacks_ver {
-            return v;
-        }
-    }
-    let entries = build_shoku_shinzen_index(&shoku_shinzen_kunten_tei_root());
-    write_index_entries_with_bin(&out, &entries);
-    entries
-}
-
-pub(crate) fn resolve_shoku_shinzen_path_cli(id: Option<&str>, query: Option<&str>) -> PathBuf {
-    if let Some(id_str) = id {
-        if let Some(p) = resolve_shoku_shinzen_path_direct(id_str) {
-            return p;
-        }
-        let idx = load_or_build_shoku_shinzen_index_cli();
-        if let Some(p) = resolve_shoku_shinzen_by_id(&idx, id_str) {
-            return p;
-        }
-    }
-    if let Some(q) = query {
-        let idx = load_or_build_shoku_shinzen_index_cli();
-        if let Some(hit) = best_match(&idx, q, 1).into_iter().next() {
             return PathBuf::from(&hit.entry.path);
         }
     }
@@ -5262,8 +4823,7 @@ pub(crate) fn sniff_xml_encoding(head: &[u8]) -> Option<String> {
 mod cmd;
 use cmd::{
     cbeta as cmd_cbeta, gretil as cmd_gretil, muktabodha as cmd_muktabodha,
-    research as cmd_research, sarit as cmd_sarit, shinzen as cmd_shinzen,
-    shoku_shinzen as cmd_shoku_shinzen, tipitaka as cmd_tipitaka,
+    research as cmd_research, sarit as cmd_sarit, tipitaka as cmd_tipitaka,
 };
 
 #[cfg(test)]

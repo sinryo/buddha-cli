@@ -11,7 +11,7 @@ use crate::text_utils::{
     normalized_with_spaces, score_precomputed_slices, score_sanskrit_precomputed_slices,
     PrecomputedQuery, PrecomputedSanskritQuery, XML_PHRASE_GAP,
 };
-use crate::{IndexEntry, ShinzenWorkCatalog, ShinzenWorkEntry, ShinzenWorkRange};
+use crate::IndexEntry;
 use memchr::memmem;
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -32,8 +32,6 @@ const FLAG_IS_TOC: u8 = 1 << 0;
 const FLAG_HAS_META: u8 = 1 << 1;
 const FLAG_HAS_HEADS_PREVIEW: u8 = 1 << 2;
 const FLAG_TIPITAKA_V2: u8 = 1 << 3;
-const FLAG_SHINZEN_V1: u8 = 1 << 4;
-const FLAG_SHOKU_V1: u8 = 1 << 5;
 const FLAG_RESEARCH_V1: u8 = 1 << 6;
 const FLAG_LACKS_COMPOSITE_ALIAS: u8 = 1 << 7;
 
@@ -41,8 +39,6 @@ const FLAG_LACKS_COMPOSITE_ALIAS: u8 = 1 << 7;
 pub enum IndexValidator {
     Basic,
     Tipitaka,
-    Shinzen,
-    ShokuShinzen,
     Research,
 }
 
@@ -110,8 +106,6 @@ fn entry_flags(e: &IndexEntry) -> u8 {
         if let Some(v) = m.get("indexVersion").map(|s| s.as_str()) {
             match v {
                 "tipitaka_index_v2" => f |= FLAG_TIPITAKA_V2,
-                "shinzen_index_v1" => f |= FLAG_SHINZEN_V1,
-                "shoku_shinzen_index_v1" => f |= FLAG_SHOKU_V1,
                 "research_index_v1" => f |= FLAG_RESEARCH_V1,
                 _ => {}
             }
@@ -440,16 +434,6 @@ fn validate_mmap_index(
                         return false;
                     }
                 }
-                IndexValidator::Shinzen => {
-                    if (rec.flags & FLAG_SHINZEN_V1) == 0 {
-                        return false;
-                    }
-                }
-                IndexValidator::ShokuShinzen => {
-                    if (rec.flags & FLAG_SHOKU_V1) == 0 {
-                        return false;
-                    }
-                }
                 IndexValidator::Research => {
                     if (rec.flags & FLAG_RESEARCH_V1) == 0 {
                         return false;
@@ -694,185 +678,6 @@ pub fn load_index_entries_fast(json_path: &Path) -> Option<Vec<IndexEntry>> {
     let entries: Vec<IndexEntry> = serde_json::from_slice(&json_bytes).ok()?;
     write_bin_atomic(&bin_path, &encode_index_bin(&entries, secs, nanos, jlen));
     Some(entries)
-}
-
-const WCT_MAGIC: &[u8; 8] = b"BUDWCT01";
-
-fn put_opt_str(buf: &mut Vec<u8>, s: &Option<String>) {
-    match s {
-        None => buf.push(0),
-        Some(v) => {
-            buf.push(1);
-            put_str(buf, v);
-        }
-    }
-}
-
-fn get_opt_str(data: &[u8], pos: &mut usize) -> Option<Option<String>> {
-    if *pos >= data.len() {
-        return None;
-    }
-    let tag = data[*pos];
-    *pos += 1;
-    if tag == 0 {
-        Some(None)
-    } else if tag == 1 {
-        Some(Some(get_str(data, pos)?))
-    } else {
-        None
-    }
-}
-
-fn put_str_vec(buf: &mut Vec<u8>, items: &[String]) {
-    put_u32(buf, items.len() as u32);
-    for s in items {
-        put_str(buf, s);
-    }
-}
-
-fn get_str_vec(data: &[u8], pos: &mut usize) -> Option<Vec<String>> {
-    let n = get_u32(data, pos)? as usize;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        out.push(get_str(data, pos)?);
-    }
-    Some(out)
-}
-
-fn encode_work_catalog_bin(
-    cat: &ShinzenWorkCatalog,
-    mtime_secs: u64,
-    mtime_nanos: u32,
-    json_len: u64,
-) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(cat.entries.len() * 256 + 64);
-    buf.extend_from_slice(WCT_MAGIC);
-    put_u64(&mut buf, mtime_secs);
-    put_u32(&mut buf, mtime_nanos);
-    put_u64(&mut buf, json_len);
-    put_str(&mut buf, &cat.index_version);
-    put_str(&mut buf, &cat.source);
-    put_str_vec(&mut buf, &cat.warnings);
-    put_u32(&mut buf, cat.entries.len() as u32);
-    for e in &cat.entries {
-        put_str(&mut buf, &e.id);
-        put_str(&mut buf, &e.title);
-        put_str_vec(&mut buf, &e.aliases);
-        put_opt_str(&mut buf, &e.author);
-        put_str(&mut buf, &e.summary);
-        put_str(&mut buf, &e.range.start_volume);
-        put_str(&mut buf, &e.range.start_page);
-        put_str(&mut buf, &e.range.start_id);
-        put_opt_str(&mut buf, &e.range.end_volume);
-        put_opt_str(&mut buf, &e.range.end_page);
-        put_opt_str(&mut buf, &e.range.end_id);
-        put_str(&mut buf, &e.range.citation);
-        put_str(&mut buf, &e.confidence);
-        put_str(&mut buf, &e.source);
-        put_str_vec(&mut buf, &e.evidence);
-        put_str_vec(&mut buf, &e.warnings);
-    }
-    buf
-}
-
-fn decode_work_catalog_bin(
-    data: &[u8],
-    expect_secs: u64,
-    expect_nanos: u32,
-    expect_len: u64,
-) -> Option<ShinzenWorkCatalog> {
-    if data.len() < 28 || &data[0..8] != WCT_MAGIC {
-        return None;
-    }
-    let mut pos = 8;
-    let secs = get_u64(data, &mut pos)?;
-    let nanos = get_u32(data, &mut pos)?;
-    let jlen = get_u64(data, &mut pos)?;
-    if secs != expect_secs || nanos != expect_nanos || jlen != expect_len {
-        return None;
-    }
-    let index_version = get_str(data, &mut pos)?;
-    let source = get_str(data, &mut pos)?;
-    let warnings = get_str_vec(data, &mut pos)?;
-    let count = get_u32(data, &mut pos)? as usize;
-    let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        let id = get_str(data, &mut pos)?;
-        let title = get_str(data, &mut pos)?;
-        let aliases = get_str_vec(data, &mut pos)?;
-        let author = get_opt_str(data, &mut pos)?;
-        let summary = get_str(data, &mut pos)?;
-        let range = ShinzenWorkRange {
-            start_volume: get_str(data, &mut pos)?,
-            start_page: get_str(data, &mut pos)?,
-            start_id: get_str(data, &mut pos)?,
-            end_volume: get_opt_str(data, &mut pos)?,
-            end_page: get_opt_str(data, &mut pos)?,
-            end_id: get_opt_str(data, &mut pos)?,
-            citation: get_str(data, &mut pos)?,
-        };
-        let confidence = get_str(data, &mut pos)?;
-        let source = get_str(data, &mut pos)?;
-        let evidence = get_str_vec(data, &mut pos)?;
-        let warnings = get_str_vec(data, &mut pos)?;
-        entries.push(ShinzenWorkEntry {
-            id,
-            title,
-            aliases,
-            author,
-            summary,
-            range,
-            confidence,
-            source,
-            evidence,
-            warnings,
-        });
-    }
-    Some(ShinzenWorkCatalog {
-        index_version,
-        source,
-        entries,
-        warnings,
-    })
-}
-
-/// Fast loader for `*-work-catalog.json` backed by an auto-maintained `*-work-catalog.bin` sidecar.
-pub fn load_work_catalog_fast(
-    json_path: &Path,
-    expected_version: &str,
-) -> Option<ShinzenWorkCatalog> {
-    let (secs, nanos, jlen) = file_mtime_size(json_path)?;
-    let bin_path = json_path.with_extension("bin");
-    if let Ok(file) = File::open(&bin_path) {
-        if let Ok(mmap) = unsafe { Mmap::map(&file) } {
-            if let Some(cat) = decode_work_catalog_bin(&mmap, secs, nanos, jlen) {
-                if cat.index_version == expected_version {
-                    return Some(cat);
-                }
-            }
-        }
-    }
-    let json_bytes = std::fs::read(json_path).ok()?;
-    let cat: ShinzenWorkCatalog = serde_json::from_slice(&json_bytes).ok()?;
-    if cat.index_version != expected_version {
-        return None;
-    }
-    write_bin_atomic(&bin_path, &encode_work_catalog_bin(&cat, secs, nanos, jlen));
-    Some(cat)
-}
-
-/// Write `*-work-catalog.json` and update its `*-work-catalog.bin` sidecar atomically.
-pub fn write_work_catalog_with_bin(json_path: &Path, cat: &ShinzenWorkCatalog) {
-    if let Some(parent) = json_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json_str) = serde_json::to_string_pretty(cat) {
-        let _ = std::fs::write(json_path, json_str);
-        if let Some((secs, nanos, jlen)) = file_mtime_size(json_path) {
-            let bin_path = json_path.with_extension("bin");
-            write_bin_atomic(&bin_path, &encode_work_catalog_bin(cat, secs, nanos, jlen));
-        }
-    }
 }
 
 /// Write `*-index.json` and update its `*-index.bin` sidecar atomically.

@@ -31,6 +31,8 @@ impl Corpus {
         .env("BUDDHA_DIR", &self.0)
         .env_remove("BUDDHA_SHINZEN_DIR")
         .env_remove("BUDDHA_SHOKU_SHINZEN_DIR")
+        .env_remove("BUDDHA_KOBO_ZENSHU_DIR")
+        .env_remove("BUDDHA_TEIHON_KOBO_ZENSHU_DIR")
         .env_remove("BUDDHA_RESEARCH_DIR")
         .args(args)
         .output()
@@ -77,7 +79,7 @@ fn all_search_groups_hits_skips_absent_corpora_and_bounds_total() {
     ]);
     assert_eq!(
         all["result"]["_meta"]["skipped"].as_array().unwrap().len(),
-        6
+        8
     );
     assert_eq!(
         all["result"]["_meta"]["corpora"]

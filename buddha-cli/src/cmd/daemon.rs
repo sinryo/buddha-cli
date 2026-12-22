@@ -8,22 +8,18 @@
 use crate::cmd::cbeta::cbeta_match_pattern;
 use crate::cmd::common::{corpus_grep_summary_to_string, operation_to_string, SearchExtra};
 use crate::regex_utils::{compile_query, FuzzyMode};
-use buddha_core::fast_search::load_work_catalog_fast;
 use buddha_core::path_resolver::{
-    cache_dir, cbeta_root, gretil_root, muktabodha_root, research_root, sarit_root,
-    shinzen_kunten_tei_root, shinzen_library_available, shoku_shinzen_kunten_tei_root,
-    shoku_shinzen_library_available, tipitaka_root,
+    cache_dir, cbeta_root, gretil_root, muktabodha_root, research_root, sarit_root, tipitaka_root,
 };
 use buddha_core::photon_index::{load_inverted_index, load_norm_stream};
 use buddha_core::{
-    apply_shinzen_work_titles, cbeta_grep_ordered_page, gretil_grep, muktabodha_grep,
-    paginate_grep_results, research_grep, sarit_grep, shinzen_grep, shoku_shinzen_grep,
-    tipitaka_grep, GrepOrder, ShinzenWorkCatalog, SHINZEN_WORK_CATALOG_INDEX_VERSION,
+    cbeta_grep_ordered_page, gretil_grep, muktabodha_grep, paginate_grep_results, research_grep,
+    sarit_grep, tipitaka_grep, GrepOrder,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -77,14 +73,8 @@ pub enum DaemonQuery {
         max_matches_per_file: usize,
         json: bool,
     },
-    ShinzenSearch {
-        query: String,
-        max_results: usize,
-        offset: usize,
-        max_matches_per_file: usize,
-        json: bool,
-    },
-    ShokuShinzenSearch {
+    PrintSearch {
+        source: String,
         query: String,
         max_results: usize,
         offset: usize,
@@ -162,42 +152,33 @@ struct DaemonResponse {
     warmed: Option<Vec<String>>,
 }
 
+/// 要求や応答の中身が変わったら上げる。入れ替え前から動いている古い常駐 process に
+/// 新しい CLI の問いを渡して、古い答えを受け取ることを防ぐ。
+const PROTOCOL: u32 = 2;
+
 pub fn socket_path() -> PathBuf {
-    cache_dir().join("buddha.sock")
+    cache_dir().join(format!("buddha-v{PROTOCOL}.sock"))
 }
 
 pub fn pid_path() -> PathBuf {
-    cache_dir().join("buddha.pid")
-}
-
-fn cached_shinzen_catalog(shoku: bool) -> Option<Arc<ShinzenWorkCatalog>> {
-    static SHINZEN_CAT: OnceLock<Option<Arc<ShinzenWorkCatalog>>> = OnceLock::new();
-    static SHOKU_CAT: OnceLock<Option<Arc<ShinzenWorkCatalog>>> = OnceLock::new();
-    let cell = if shoku { &SHOKU_CAT } else { &SHINZEN_CAT };
-    cell.get_or_init(|| {
-        let fname = if shoku {
-            "shoku-shinzen-work-catalog.json"
-        } else {
-            "shinzen-work-catalog.json"
-        };
-        load_work_catalog_fast(&cache_dir().join(fname), SHINZEN_WORK_CATALOG_INDEX_VERSION)
-            .map(Arc::new)
-    })
-    .clone()
+    cache_dir().join(format!("buddha-v{PROTOCOL}.pid"))
 }
 
 /// Pre-warm all installed PHOTON inverted/normalized mmap indexes and work catalogs in parallel.
 pub fn warm_indexes() -> Vec<String> {
-    let sources: [(&str, PathBuf, bool); 8] = [
+    let mut sources: Vec<(&str, PathBuf, bool)> = vec![
         ("cbeta", cbeta_root(), true),
-        ("shinzen", shinzen_kunten_tei_root(), false),
-        ("shoku_shinzen", shoku_shinzen_kunten_tei_root(), false),
         ("tipitaka", tipitaka_root(), true),
         ("gretil", gretil_root(), true),
         ("sarit", sarit_root(), true),
         ("muktabodha", muktabodha_root(), true),
         ("research", research_root(), true),
     ];
+    sources.extend(
+        buddha_core::print_corpus::PRINT_CORPORA
+            .iter()
+            .map(|c| (c.source, c.tei_root(), false)),
+    );
     let mut warmed: Vec<String> = sources
         .par_iter()
         .filter_map(|(name, root, has_norm)| {
@@ -214,11 +195,10 @@ pub fn warm_indexes() -> Vec<String> {
             loaded_any.then_some((*name).to_string())
         })
         .collect();
-    if cached_shinzen_catalog(false).is_some() {
-        warmed.push("shinzen-work-catalog".to_string());
-    }
-    if cached_shinzen_catalog(true).is_some() {
-        warmed.push("shoku-shinzen-work-catalog".to_string());
+    for corpus in buddha_core::print_corpus::PRINT_CORPORA {
+        if !corpus.catalog().works.is_empty() {
+            warmed.push(format!("{}-work-catalog", corpus.slug));
+        }
     }
     warmed
 }
@@ -431,78 +411,28 @@ fn execute_query(q: DaemonQuery) -> anyhow::Result<String> {
                 serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file,"loose":loose}),
             )
         }
-        DaemonQuery::ShinzenSearch {
+        DaemonQuery::PrintSearch {
+            source,
             query,
             max_results,
             offset,
             max_matches_per_file,
             json,
         } => {
-            if !shinzen_library_available() {
-                anyhow::bail!("SHINZEN data unavailable; run buddha init or install the corpus");
-            }
-            let results = shinzen_grep(
-                &shinzen_kunten_tei_root(),
+            let corpus = buddha_core::print_corpus::corpus(&source)
+                .filter(|c| c.available())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{source} data unavailable; run buddha init or install the corpus"
+                    )
+                })?;
+            super::print_corpus::search_to_string(
+                corpus,
                 &query,
-                usize::MAX,
-                max_matches_per_file,
-            );
-            let (mut results, total) = paginate_grep_results(results, offset, max_results);
-            if !results.is_empty() {
-                if let Some(cat) = cached_shinzen_catalog(false) {
-                    apply_shinzen_work_titles(&mut results, &cat, false);
-                }
-            }
-            corpus_grep_summary_to_string(
-                "shinzen-fetch",
-                Some(total),
-                &query,
-                &query,
-                &results,
-                "Use shinzen-fetch with id + lineNumber for context",
-                json,
-                SearchExtra::None,
-                None,
+                max_results,
                 offset,
-                serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file}),
-            )
-        }
-        DaemonQuery::ShokuShinzenSearch {
-            query,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => {
-            if !shoku_shinzen_library_available() {
-                anyhow::bail!(
-                    "SHOKU_SHINZEN data unavailable; run buddha init or install the corpus"
-                );
-            }
-            let results = shoku_shinzen_grep(
-                &shoku_shinzen_kunten_tei_root(),
-                &query,
-                usize::MAX,
                 max_matches_per_file,
-            );
-            let (mut results, total) = paginate_grep_results(results, offset, max_results);
-            if !results.is_empty() {
-                if let Some(cat) = cached_shinzen_catalog(true) {
-                    apply_shinzen_work_titles(&mut results, &cat, true);
-                }
-            }
-            corpus_grep_summary_to_string(
-                "shoku-shinzen-fetch",
-                Some(total),
-                &query,
-                &query,
-                &results,
-                "Use shoku-shinzen-fetch with id + lineNumber for context",
                 json,
-                SearchExtra::None,
-                None,
-                offset,
-                serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file}),
             )
         }
         DaemonQuery::Search {

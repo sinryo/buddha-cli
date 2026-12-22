@@ -1,5 +1,13 @@
 use serde_json::{json, Value};
 
+/// 作品目録を持つ活字叢書。
+const PRINT_SOURCES: &[&str] = &[
+    "shinzen",
+    "shoku_shinzen",
+    "kobo_zenshu",
+    "teihon_kobo_zenshu",
+];
+
 /// All unified tool names.
 const UNIFIED_TOOLS: &[&str] = &[
     "search",
@@ -199,6 +207,8 @@ pub fn validate_unified_call(id: &Value, name: &str, args: &Value) -> Option<Val
         "muktabodha",
         "shinzen",
         "shoku_shinzen",
+        "kobo_zenshu",
+        "teihon_kobo_zenshu",
         "research",
     ];
     const SEARCH_SOURCES: &[&str] = &[
@@ -211,6 +221,8 @@ pub fn validate_unified_call(id: &Value, name: &str, args: &Value) -> Option<Val
         "muktabodha",
         "shinzen",
         "shoku_shinzen",
+        "kobo_zenshu",
+        "teihon_kobo_zenshu",
         "research",
         "sat",
         "jozen",
@@ -222,6 +234,8 @@ pub fn validate_unified_call(id: &Value, name: &str, args: &Value) -> Option<Val
         "muktabodha",
         "shinzen",
         "shoku_shinzen",
+        "kobo_zenshu",
+        "teihon_kobo_zenshu",
         "sat",
     ];
 
@@ -229,7 +243,7 @@ pub fn validate_unified_call(id: &Value, name: &str, args: &Value) -> Option<Val
     let allowed = match name {
         "search" => Some(SEARCH_SOURCES),
         "title_search" | "resolve" => Some(LOCAL_SOURCES),
-        "work_catalog" => Some(&["shinzen", "shoku_shinzen"][..]),
+        "work_catalog" => Some(PRINT_SOURCES),
         "fetch" => Some(SEARCH_SOURCES),
         "pipeline" => Some(PIPELINE_SOURCES),
         _ => None,
@@ -276,7 +290,7 @@ pub fn validate_unified_call(id: &Value, name: &str, args: &Value) -> Option<Val
                     name,
                     "missing_required_field",
                     "source",
-                    "Missing required field 'source'. Use 'shinzen' or 'shoku_shinzen'."
+                    "Missing required field 'source'. Use 'shinzen', 'shoku_shinzen', 'kobo_zenshu' or 'teihon_kobo_zenshu'."
                         .to_string(),
                     allowed,
                     Vec::new(),
@@ -419,7 +433,7 @@ pub fn unified_tools_list() -> Vec<Value> {
                 "properties": {
                     "source": {
                         "type": "string",
-                        "enum": ["all", "local", "cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "research", "sat", "jozen"],
+                        "enum": ["all", "local", "cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "kobo_zenshu", "teihon_kobo_zenshu", "research", "sat", "jozen"],
                         "description": "Omitted or local: script-selected local corpora; all: every installed local corpus."
                     },
                     "query": {"type": "string", "minLength": 1, "description": "Phrase or regex. Plain text crosses lines/markup/variants."},
@@ -451,7 +465,7 @@ pub fn unified_tools_list() -> Vec<Value> {
                 "properties": {
                     "source": {
                         "type": "string",
-                        "enum": ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "research"],
+                        "enum": ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "kobo_zenshu", "teihon_kobo_zenshu", "research"],
                         "description": "Corpus to search. Required."
                     },
                     "query": {"type": "string", "minLength": 1, "description": "Title to search."},
@@ -462,14 +476,14 @@ pub fn unified_tools_list() -> Vec<Value> {
         ),
         tool(
             "work_catalog",
-            "Find a work by title or author in 真言宗全書 or 続真言宗全書. Call this before passage search when the user names a work/person. SZW/SKZW results with a resolved page range include a fetch nextAction; confidence='metadata-only' instead includes a search nextAction and must not be fetched as body text.",
+            "Find a work by title or author in the printed Shingon collections. Call this before passage search when the user names a work/person, then follow nextActions; confidence='metadata-only' works have no fetchable pages.",
             json!({
                 "type": "object",
                 "properties": {
                     "source": {
                         "type": "string",
-                        "enum": ["shinzen", "shoku_shinzen"],
-                        "description": "shinzen=真言宗全書; shoku_shinzen=続真言宗全書"
+                        "enum": PRINT_SOURCES,
+                        "description": "真言宗全書; 続真言宗全書; 弘法大師全集 増補三版; 定本弘法大師全集"
                     },
                     "query": {"type": "string", "minLength": 1, "description": "Title / author / alias substring (normalized match)"},
                     "volume": {"type": "string", "description": "Filter by volume number, e.g. '13'"},
@@ -493,7 +507,7 @@ pub fn unified_tools_list() -> Vec<Value> {
                 "properties": {
                     "source": {
                         "type": "string",
-                        "enum": ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "research", "sat", "jozen"],
+                        "enum": ["cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "kobo_zenshu", "teihon_kobo_zenshu", "research", "sat", "jozen"],
                         "description": "Corpus. Auto-detected from id if omitted."
                     },
                     "id": {"type": "string", "minLength": 1, "description": "Text/page/work ID. Prefer this over query."},
@@ -550,7 +564,7 @@ pub fn unified_tools_list() -> Vec<Value> {
                 "properties": {
                     "source": {
                         "type": "string",
-                        "enum": ["cbeta", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "sat"],
+                        "enum": ["cbeta", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "kobo_zenshu", "teihon_kobo_zenshu", "sat"],
                         "description": "Corpus. Required. Note: tipitaka has no pipeline."
                     },
                     "query": {"type": "string", "minLength": 1},
@@ -591,10 +605,10 @@ pub fn unified_tools_list() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "minLength": 1, "description": "User query (title/alias/author/ID). Examples: '法華経', 'T0262', 'SKZW0001'."},
-                    "sources": {"type": "array", "items": {"type": "string", "enum": ["cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","research"]}, "description": "Search scope."},
+                    "sources": {"type": "array", "items": {"type": "string", "enum": ["cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","kobo_zenshu","teihon_kobo_zenshu","research"]}, "description": "Search scope."},
                     "limitPerSource": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5, "description": "Max candidates per source."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 10, "description": "Max total candidates."},
-                    "preferSource": {"type": "string", "enum": ["cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","research"], "description": "Optional ranking bias."},
+                    "preferSource": {"type": "string", "enum": ["cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","kobo_zenshu","teihon_kobo_zenshu","research"], "description": "Optional ranking bias."},
                     "minScore": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.1, "description": "Filter threshold."}
                 },
                 "required": ["query"]
@@ -717,13 +731,15 @@ fn dispatch_search(source: &str, args: &Value) -> (String, Value) {
         "muktabodha" => "muktabodha_search",
         "shinzen" => "shinzen_search",
         "shoku_shinzen" => "shoku_shinzen_search",
+        "kobo_zenshu" => "kobo_zenshu_search",
+        "teihon_kobo_zenshu" => "teihon_kobo_zenshu_search",
         "research" => "research_search",
         "sat" => "sat_search",
         "jozen" => "jozen_search",
         _ => {
             return (
                 "_error".to_string(),
-                json!({"message": format!("Unknown source for search: '{}'. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen, research, sat, jozen.", source)}),
+                json!({"message": format!("Unknown source for search: '{}'. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen, kobo_zenshu, teihon_kobo_zenshu, research, sat, jozen.", source)}),
             )
         }
     };
@@ -741,11 +757,13 @@ fn dispatch_title_search(source: &str, args: &Value) -> (String, Value) {
         "muktabodha" => "muktabodha_title_search",
         "shinzen" => "shinzen_title_search",
         "shoku_shinzen" => "shoku_shinzen_title_search",
+        "kobo_zenshu" => "kobo_zenshu_title_search",
+        "teihon_kobo_zenshu" => "teihon_kobo_zenshu_title_search",
         "research" => "research_title_search",
         _ => {
             return (
                 "_error".to_string(),
-                json!({"message": format!("Unknown source for title_search: '{}'. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen, research.", source)}),
+                json!({"message": format!("Unknown source for title_search: '{}'. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen, kobo_zenshu, teihon_kobo_zenshu, research.", source)}),
             )
         }
     };
@@ -758,9 +776,11 @@ fn dispatch_work_catalog(source: &str, args: &Value) -> (String, Value) {
     match source {
         "" | "shinzen" => ("shinzen_work_catalog".to_string(), args),
         "shoku_shinzen" => ("shoku_shinzen_work_catalog".to_string(), args),
+        "kobo_zenshu" => ("kobo_zenshu_work_catalog".to_string(), args),
+        "teihon_kobo_zenshu" => ("teihon_kobo_zenshu_work_catalog".to_string(), args),
         other => (
             "_error".to_string(),
-            json!({"message": format!("Unknown source for work_catalog: '{}'. Valid: shinzen, shoku_shinzen.", other)}),
+            json!({"message": format!("Unknown source for work_catalog: '{}'. Valid: shinzen, shoku_shinzen, kobo_zenshu, teihon_kobo_zenshu.", other)}),
         ),
     }
 }
@@ -810,6 +830,8 @@ fn dispatch_fetch(source: &str, args: &Value) -> (String, Value) {
         "muktabodha" => ("muktabodha_fetch".to_string(), args_out),
         "shinzen" => ("shinzen_fetch".to_string(), args_out),
         "shoku_shinzen" => ("shoku_shinzen_fetch".to_string(), args_out),
+        "kobo_zenshu" => ("kobo_zenshu_fetch".to_string(), args_out),
+        "teihon_kobo_zenshu" => ("teihon_kobo_zenshu_fetch".to_string(), args_out),
         "research" => ("research_fetch".to_string(), args_out),
         "sat" => {
             // SAT: useid → sat_detail, url → sat_fetch
@@ -834,13 +856,13 @@ fn dispatch_fetch(source: &str, args: &Value) -> (String, Value) {
             } else {
                 (
                     "_error".to_string(),
-                    json!({"message": "Cannot detect source from id. Please specify 'source' explicitly. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen, sat, jozen."}),
+                    json!({"message": "Cannot detect source from id. Please specify 'source' explicitly. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen, kobo_zenshu, teihon_kobo_zenshu, sat, jozen."}),
                 )
             }
         }
         other => (
             "_error".to_string(),
-            json!({"message": format!("Unknown source for fetch: '{}'. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen, sat, jozen.", other)}),
+            json!({"message": format!("Unknown source for fetch: '{}'. Valid: cbeta, tipitaka, gretil, sarit, muktabodha, shinzen, shoku_shinzen, kobo_zenshu, teihon_kobo_zenshu, sat, jozen.", other)}),
         ),
     }
 }
@@ -855,6 +877,8 @@ fn dispatch_pipeline(source: &str, args: &Value) -> (String, Value) {
         "muktabodha" => "muktabodha_pipeline",
         "shinzen" => "shinzen_pipeline",
         "shoku_shinzen" => "shoku_shinzen_pipeline",
+        "kobo_zenshu" => "kobo_zenshu_pipeline",
+        "teihon_kobo_zenshu" => "teihon_kobo_zenshu_pipeline",
         "sat" => "sat_pipeline",
         "tipitaka" => {
             return (
@@ -865,7 +889,7 @@ fn dispatch_pipeline(source: &str, args: &Value) -> (String, Value) {
         _ => {
             return (
                 "_error".to_string(),
-                json!({"message": format!("Unknown source for pipeline: '{}'. Valid: cbeta, gretil, sarit, muktabodha, shinzen, shoku_shinzen, sat.", source)}),
+                json!({"message": format!("Unknown source for pipeline: '{}'. Valid: cbeta, gretil, sarit, muktabodha, shinzen, shoku_shinzen, kobo_zenshu, teihon_kobo_zenshu, sat.", source)}),
             )
         }
     };
@@ -899,6 +923,8 @@ fn legacy_to_unified(tool_name: &str) -> Option<(&'static str, &'static str)> {
         "muktabodha_search" => Some(("search", "muktabodha")),
         "shinzen_search" => Some(("search", "shinzen")),
         "shoku_shinzen_search" => Some(("search", "shoku_shinzen")),
+        "kobo_zenshu_search" => Some(("search", "kobo_zenshu")),
+        "teihon_kobo_zenshu_search" => Some(("search", "teihon_kobo_zenshu")),
         "research_search" => Some(("search", "research")),
         "sat_search" => Some(("search", "sat")),
         "jozen_search" => Some(("search", "jozen")),
@@ -910,6 +936,8 @@ fn legacy_to_unified(tool_name: &str) -> Option<(&'static str, &'static str)> {
         "muktabodha_title_search" => Some(("title_search", "muktabodha")),
         "shinzen_title_search" => Some(("title_search", "shinzen")),
         "shoku_shinzen_title_search" => Some(("title_search", "shoku_shinzen")),
+        "kobo_zenshu_title_search" => Some(("title_search", "kobo_zenshu")),
+        "teihon_kobo_zenshu_title_search" => Some(("title_search", "teihon_kobo_zenshu")),
         "research_title_search" => Some(("title_search", "research")),
 
         "cbeta_fetch" => Some(("fetch", "cbeta")),
@@ -919,6 +947,8 @@ fn legacy_to_unified(tool_name: &str) -> Option<(&'static str, &'static str)> {
         "muktabodha_fetch" => Some(("fetch", "muktabodha")),
         "shinzen_fetch" => Some(("fetch", "shinzen")),
         "shoku_shinzen_fetch" => Some(("fetch", "shoku_shinzen")),
+        "kobo_zenshu_fetch" => Some(("fetch", "kobo_zenshu")),
+        "teihon_kobo_zenshu_fetch" => Some(("fetch", "teihon_kobo_zenshu")),
         "research_fetch" => Some(("fetch", "research")),
         "sat_detail" => Some(("fetch", "sat")),
         "sat_fetch" => Some(("fetch", "sat")),
@@ -926,6 +956,8 @@ fn legacy_to_unified(tool_name: &str) -> Option<(&'static str, &'static str)> {
 
         "shinzen_work_catalog" => Some(("work_catalog", "shinzen")),
         "shoku_shinzen_work_catalog" => Some(("work_catalog", "shoku_shinzen")),
+        "kobo_zenshu_work_catalog" => Some(("work_catalog", "kobo_zenshu")),
+        "teihon_kobo_zenshu_work_catalog" => Some(("work_catalog", "teihon_kobo_zenshu")),
 
         "cbeta_pipeline" => Some(("pipeline", "cbeta")),
         "gretil_pipeline" => Some(("pipeline", "gretil")),
@@ -933,6 +965,8 @@ fn legacy_to_unified(tool_name: &str) -> Option<(&'static str, &'static str)> {
         "muktabodha_pipeline" => Some(("pipeline", "muktabodha")),
         "shinzen_pipeline" => Some(("pipeline", "shinzen")),
         "shoku_shinzen_pipeline" => Some(("pipeline", "shoku_shinzen")),
+        "kobo_zenshu_pipeline" => Some(("pipeline", "kobo_zenshu")),
+        "teihon_kobo_zenshu_pipeline" => Some(("pipeline", "teihon_kobo_zenshu")),
         "sat_pipeline" => Some(("pipeline", "sat")),
 
         "buddha_resolve" => Some(("resolve", "")),
@@ -1120,7 +1154,7 @@ pub fn add_search_continuation(response: &mut Value, tool_name: &str, args: &Val
         });
     if total == 0 {
         let hint = if source == "cbeta" {
-            "No matches. Try shorter terms, variant or traditional characters, or another corpus. Japanese works in Taisho volumes 56–84: SAT; Kukai and Shingon ritual works: shinzen / shoku_shinzen."
+            "No matches. Try shorter terms, variant or traditional characters, or another corpus. Japanese works in Taisho volumes 56–84: SAT; Kukai and Shingon ritual works: kobo_zenshu / teihon_kobo_zenshu / shinzen / shoku_shinzen."
         } else {
             "No matches. Try shorter terms, spelling variants, or another corpus."
         };
