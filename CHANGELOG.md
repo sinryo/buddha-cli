@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Removed
+- Unused SHINZEN / SHOKU_SHINZEN work-list and summary TSV files from `buddha-core/src`. Work data comes from `catalog/*.tsv` in the local corpus.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added
