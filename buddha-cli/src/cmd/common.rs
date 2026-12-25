@@ -201,174 +201,9 @@ pub(crate) fn search_page_content(meta: &serde_json::Value) -> serde_json::Value
     content
 }
 
-pub(crate) fn corpus_grep_summary(
-    fetch_cmd: &str,
-    total_matched: Option<usize>,
-    pattern: &str,
-    query: &str,
-    results: &[buddha_core::GrepResult],
-    hint: &str,
-    json: bool,
-    extra: SearchExtra,
-    offset: usize,
-    continuation_args: serde_json::Value,
-) -> anyhow::Result<()> {
-    corpus_grep_summary_inner(
-        fetch_cmd,
-        total_matched,
-        pattern,
-        query,
-        results,
-        hint,
-        json,
-        extra,
-        None,
-        offset,
-        continuation_args,
-    )
-}
-
-pub(crate) fn indic_grep_summary(
-    fetch_cmd: &str,
-    total_matched: Option<usize>,
-    pattern: &str,
-    query: &str,
-    loose: bool,
-    results: &[buddha_core::GrepResult],
-    hint: &str,
-    json: bool,
-    extra: SearchExtra,
-    offset: usize,
-    continuation_args: serde_json::Value,
-) -> anyhow::Result<()> {
-    corpus_grep_summary_inner(
-        fetch_cmd,
-        total_matched,
-        pattern,
-        query,
-        results,
-        hint,
-        json,
-        extra,
-        Some(loose),
-        offset,
-        continuation_args,
-    )
-}
-
-pub(crate) fn corpus_grep_summary_to_string(
-    fetch_cmd: &str,
-    total_matched: Option<usize>,
-    pattern: &str,
-    query: &str,
-    results: &[buddha_core::GrepResult],
-    hint: &str,
-    json: bool,
-    extra: SearchExtra,
-    loose: Option<bool>,
-    offset: usize,
-    continuation_args: serde_json::Value,
-) -> anyhow::Result<String> {
-    let is_regex = buddha_core::text_utils::looks_like_user_regex(query)
-        || (query.contains('|')
-            && fetch_cmd != "cbeta-fetch"
-            && !buddha_core::print_corpus::PRINT_CORPORA
-                .iter()
-                .any(|c| fetch_cmd.strip_suffix("-fetch") == Some(c.slug)));
-    let warning = "Regex matches do not cross lines. Remove regex symbols to search as a phrase.";
-    if json {
-        let mut meta = serde_json::json!({
-            "searchPattern": pattern.chars().take(200).collect::<String>(),
-            "query": query,
-            "totalFiles": results.len(),
-            "results": results,
-            "hint": if total_matched.unwrap_or(results.len()) == 0 { no_results_hint(fetch_cmd) } else { hint }
-        });
-        meta["queryMode"] = serde_json::json!(if is_regex { "regex" } else { "phrase" });
-        if is_regex {
-            meta["warnings"] = serde_json::json!([warning]);
-        }
-        if let Some(loose) = loose {
-            annotate_indic_search(
-                &mut meta,
-                query,
-                loose,
-                total_matched.unwrap_or(results.len()) == 0,
-            );
-        }
-        if let Some(total) = total_matched {
-            // Files that matched before --max-results truncation.
-            meta["totalFilesMatched"] = serde_json::json!(total);
-        }
-        annotate_search_page(
-            &mut meta,
-            &fetch_cmd.replace("-fetch", "_search").replace('-', "_"),
-            continuation_args,
-            offset,
-            total_matched.unwrap_or(results.len()),
-            results.len(),
-        );
-        let summary = format!("Found {} files with matches for '{}'", results.len(), query);
-        let envelope = serde_json::json!({
-            "jsonrpc":"2.0","id": serde_json::Value::Null,
-            "result": { "content": [{"type":"text","text": summary}], "_meta": meta, "structuredContent": search_page_content(&meta) }
-        });
-        Ok(format!("{}\n", cli_json(&envelope)?))
-    } else {
-        let mut out = String::new();
-        if is_regex {
-            out.push_str(&format!("# {warning}\n"));
-        }
-        if loose == Some(false)
-            && !is_regex
-            && query.is_ascii()
-            && total_matched.unwrap_or(results.len()) == 0
-        {
-            out.push_str("# No matches. Retry with --loose to ignore diacritics and case.\n");
-        }
-        out.push_str(&render_grep_text(
-            fetch_cmd,
-            total_matched,
-            results,
-            extra,
-            offset,
-        ));
-        if total_matched.unwrap_or(results.len()) == 0 {
-            out.push_str(&format!("# {}\n", no_results_hint(fetch_cmd)));
-        }
-        Ok(out)
-    }
-}
-
-fn corpus_grep_summary_inner(
-    fetch_cmd: &str,
-    total_matched: Option<usize>,
-    pattern: &str,
-    query: &str,
-    results: &[buddha_core::GrepResult],
-    hint: &str,
-    json: bool,
-    extra: SearchExtra,
-    loose: Option<bool>,
-    offset: usize,
-    continuation_args: serde_json::Value,
-) -> anyhow::Result<()> {
-    let rendered = corpus_grep_summary_to_string(
-        fetch_cmd,
-        total_matched,
-        pattern,
-        query,
-        results,
-        hint,
-        json,
-        extra,
-        loose,
-        offset,
-        continuation_args,
-    )?;
-    print!("{rendered}");
-    Ok(())
-}
+/// 索引を使わない検索の、正規表現についての断り。
+pub(crate) const BY_LINE: &str =
+    "Regex matches do not cross lines. Remove regex symbols to search as a phrase.";
 
 /// Text-mode rendering of a fetch whose `_meta` carries `matchedId` / `preferredCitation`
 /// (活字叢書): citation header, body, continuation hint.
@@ -413,9 +248,9 @@ pub(crate) fn print_text_continuation(pagination: &serde_json::Map<String, serde
     }
 }
 
-fn no_results_hint(fetch_cmd: &str) -> &'static str {
+pub(crate) fn no_results_hint(fetch_cmd: &str) -> &'static str {
     if fetch_cmd == "cbeta-fetch" {
-        "No matches. Try shorter terms, variant or traditional characters, or another corpus. Japanese works in Taisho volumes 56–84 are in SAT; for Kukai and Shingon ritual works try shinzen / shoku_shinzen."
+        "No matches. Try shorter terms, variant or traditional characters, or another corpus. Works of Taisho volumes 56–84 that are not installed are in SAT; for Kukai and Shingon ritual works try kobo_zenshu / teihon_kobo_zenshu / shinzen / shoku_shinzen."
     } else {
         "No matches. Try shorter terms, spelling variants, or another corpus."
     }
@@ -520,8 +355,12 @@ pub(crate) fn render_grep_text(
             if let Some(ln) = m.line_number {
                 let _ = write!(loc, "L{}", ln);
             }
-            if let Some(sec) = m.section.as_deref().filter(|s| *s == "apparatus") {
-                let _ = write!(loc, " [{}]", sec);
+            if let Some(page) = &m.printed_page {
+                let _ = write!(loc, " p.{}", page);
+            }
+            let apparatus = m.section.as_deref().filter(|s| *s == "apparatus");
+            if let Some(kind) = apparatus.or(m.matched_in.as_deref()) {
+                let _ = write!(loc, " [{}]", kind);
             }
             let _ = writeln!(
                 out,
@@ -539,7 +378,7 @@ pub(crate) fn render_grep_text(
             let command = buddha_core::operations::search_fetch_command(
                 fetch_cmd,
                 &r.file_id,
-                m.lb.as_deref(),
+                m.page_line(),
                 m.line_number,
                 2,
                 5,
@@ -663,9 +502,7 @@ pub(crate) fn annotate_indic_search(
         "phrase"
     });
     if is_regex {
-        meta["warnings"] = serde_json::json!([
-            "Regex matches do not cross lines. Remove regex symbols to search as a phrase."
-        ]);
+        meta["warnings"] = serde_json::json!([BY_LINE]);
     }
     if !loose && !is_regex && query.is_ascii() && empty {
         meta["hint"] =
@@ -768,10 +605,13 @@ pub(crate) fn cli_actions(value: &mut serde_json::Value) {
                                 flag.push(c);
                             }
                         }
-                        match value {
-                            Value::Bool(true) => command.push_str(&format!(" --{flag}")),
-                            Value::Bool(false) | Value::Null => {}
-                            _ => {
+                        // 値が並ぶ引数（`--in` など）は、旗を繰り返して渡す。
+                        for value in value.as_array().map_or(std::slice::from_ref(value), |a| a) {
+                            if value.is_null() || *value == Value::Bool(false) {
+                                continue;
+                            }
+                            command.push_str(&format!(" --{flag}"));
+                            if *value != Value::Bool(true) {
                                 let s = value
                                     .as_str()
                                     .map(str::to_owned)
@@ -784,7 +624,7 @@ pub(crate) fn cli_actions(value: &mut serde_json::Value) {
                                 } else {
                                     format!("'{}'", s.replace('\'', "'\\''"))
                                 };
-                                command.push_str(&format!(" --{flag} {quoted}"));
+                                command.push_str(&format!(" {quoted}"));
                             }
                         }
                     }
@@ -873,6 +713,26 @@ fn format_verify(value: &serde_json::Value) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+    }
+    // 字句が合わないときに、この文献で実際に読める文と、同じ文を含むほかの文献を示す。
+    let here = std::iter::once(&value["closestInText"]).filter(|v| v.is_object());
+    let others = value["elsewhere"].as_array().into_iter().flatten();
+    for (label, row) in here
+        .map(|v| ("closest in this text", v))
+        .chain(others.map(|v| ("elsewhere", v)))
+    {
+        let get = |key: &str| row[key].as_str().unwrap_or("");
+        let similarity = row["similarity"].as_f64().unwrap_or(0.0) * 100.0;
+        let _ = writeln!(
+            out,
+            "{label}: {similarity:.0}% {}  {} | {}",
+            get("id"),
+            get("title"),
+            get("text")
+        );
+        if let Some(command) = row["nextAction"]["command"].as_str() {
+            let _ = writeln!(out, "  fetch: {command}");
+        }
     }
     if let Some(actions) = value["nextActions"].as_array() {
         for action in actions {

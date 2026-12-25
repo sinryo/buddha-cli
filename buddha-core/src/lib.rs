@@ -19,8 +19,11 @@ use grep_searcher::{BinaryDetection, SearcherBuilder};
 use ignore::WalkBuilder;
 use serde::Deserialize;
 
+pub mod article;
 pub mod common_titles;
+pub mod concord;
 pub mod fast_search;
+mod line_counts;
 pub mod operations;
 pub mod path_resolver;
 pub mod photon_index;
@@ -169,6 +172,21 @@ fn is_muktabodha_file(path: &Path, name: &str) -> bool {
         }
     }
     true
+}
+
+/// CBETA の XML。いつもの置き場所を見るときは、SAT から取り込んだ56〜84巻も続けて数える。
+fn collect_cbeta_paths(
+    root: &Path,
+    accept: impl Fn(&Path, &str) -> bool + Sync + Send,
+) -> Vec<PathBuf> {
+    let mut paths = collect_xml_paths(root, &accept);
+    if root == path_resolver::cbeta_root() {
+        let imported = path_resolver::sat_texts_root();
+        if imported.is_dir() {
+            paths.extend(collect_xml_paths(&imported, &accept));
+        }
+    }
+    paths
 }
 
 fn is_research_file(path: &Path, name: &str) -> bool {
@@ -664,7 +682,7 @@ pub fn extract_shinzen_text(xml: &str) -> String {
 
 pub fn build_index(root: &Path, glob_hint: Option<&str>) -> Vec<IndexEntry> {
     let hint = glob_hint.map(|s| s.to_string());
-    let paths = collect_xml_paths(root, |path, name| {
+    let paths = collect_cbeta_paths(root, |path, name| {
         if !name.ends_with(".xml") {
             return false;
         }
@@ -1089,7 +1107,9 @@ pub fn build_research_index(root: &Path) -> Vec<IndexEntry> {
             let stem = stem_from(p);
             let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
 
-            let title = if ext == "xml" {
+            let title = if let Some(cited) = article::cited_in(p) {
+                cited
+            } else if ext == "xml" {
                 extract_tei_title(p).unwrap_or_else(|| stem.replace('_', " "))
             } else if ext == "md" {
                 extract_markdown_heading(p).unwrap_or_else(|| stem.replace('_', " "))
@@ -1608,7 +1628,7 @@ fn pick_best_cbeta_header_title(cands: &[HeaderTitleCandidate]) -> Option<String
 
 // CBETA 用: TEI ヘッダや本文の構造からメタ情報を抽出してインデックスを高精度化
 pub fn build_cbeta_index(root: &Path) -> Vec<IndexEntry> {
-    let paths = collect_xml_paths(root, |_, name| name.ends_with(".xml"));
+    let paths = collect_cbeta_paths(root, |_, name| name.ends_with(".xml"));
 
     paths
         .par_iter()
@@ -3371,12 +3391,22 @@ pub struct GrepMatch {
     /// Page-line where the match ends, when it spans more than one line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lb_end: Option<String>,
+    /// 論文の、印刷された頁。
+    #[serde(rename = "printedPage", skip_serializing_if = "Option::is_none")]
+    pub printed_page: Option<String>,
     #[serde(rename = "matchedIn", skip_serializing_if = "Option::is_none")]
     pub matched_in: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sic: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub corr: Option<String>,
+}
+
+impl GrepMatch {
+    /// 当たりの行を開くのに使える `lb`。`0002b~0011a` は巻の範囲を示すだけなので除く。
+    pub fn page_line(&self) -> Option<&str> {
+        self.lb.as_deref().filter(|lb| !lb.contains('~'))
+    }
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -3999,6 +4029,15 @@ fn lb_span(raw: &str, match_start: usize, match_end: usize) -> (Option<String>, 
 pub fn cbeta_citation(file_id: &str, lb_start: &str, lb_end: Option<&str>) -> Option<String> {
     let (canon_vol, no) = file_id.split_once('n')?;
     let no = no.trim_start_matches('0');
+    let lb_end = lb_end.filter(|end| *end != lb_start);
+    // `0002b~0011a` は、行の番号が分からない巻の範囲。
+    let (lb_start, lb_end) = match lb_start.split_once('~') {
+        Some((from, to)) => (
+            from,
+            Some(lb_end.map_or(to, |e| e.split_once('~').map_or(e, |p| p.1))),
+        ),
+        None => (lb_start, lb_end),
+    };
     let split = |lb: &str| -> Option<(String, char, String)> {
         let pos = lb.find(|c: char| c.is_ascii_alphabetic())?;
         let (page, rest) = lb.split_at(pos);

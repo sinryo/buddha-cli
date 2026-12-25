@@ -267,7 +267,11 @@ fn cross_search_fetch_commands_match_corpus_search() {
             .filter_map(|l| l.trim().strip_prefix("fetch: ").map(str::to_owned))
             .collect::<Vec<_>>()
     };
-    assert_eq!(fetches(all), fetches(specific));
+    // 表示の枠は叢書に順に配る。3件なら大蔵経2件と真言宗全書1件になる。
+    let (all, specific) = (fetches(all), fetches(specific));
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[..2], specific[..2]);
+    assert!(all[2].starts_with("buddha shinzen-fetch "), "{}", all[2]);
     let o = c.run(&["--json", "search", "六大無礙", "--max-results", "3"]);
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     let cmd = v["result"]["structuredContent"]["corpora"][0]["results"][0]["nextAction"]["command"]
@@ -277,7 +281,7 @@ fn cross_search_fetch_commands_match_corpus_search() {
     assert!(!cmd.contains("highlight"));
 }
 #[test]
-fn cross_search_continuations_use_displayed_page_size_without_gaps() {
+fn cross_search_continuations_leave_no_gaps() {
     let c = search_fixture("paging");
     let replies = c.mcp(vec![("search", json!({"query":"六大無礙","maxResults":4}))]);
     for group in replies[0]["structuredContent"]["corpora"]
@@ -287,7 +291,8 @@ fn cross_search_continuations_use_displayed_page_size_without_gaps() {
         let shown = group["results"].as_array().unwrap();
         let action = &group["nextAction"];
         assert_eq!(action["args"]["offset"], shown.len());
-        assert_eq!(action["args"]["maxResults"], shown.len().max(1));
+        assert_eq!(shown.len(), 2);
+        assert_eq!(action["args"]["maxResults"], 4);
         let next = c.mcp(vec![("search", action["args"].clone())]);
         let ids = shown
             .iter()
@@ -298,9 +303,9 @@ fn cross_search_continuations_use_displayed_page_size_without_gaps() {
         assert_eq!(
             results[0]["file_id"],
             if group["source"] == "cbeta" {
-                "T01n0004"
+                "T01n0003"
             } else {
-                "SZ01p0002"
+                "SZ01p0003"
             }
         );
         let mut seen = ids;

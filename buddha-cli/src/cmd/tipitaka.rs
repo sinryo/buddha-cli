@@ -3,8 +3,7 @@ use crate::{
     decode_xml_bytes, load_or_build_tipitaka_index_cli, resolve_tipitaka_path, slice_text_cli,
     SliceArgs,
 };
-use buddha_core::path_resolver::tipitaka_root;
-use buddha_core::{extract_text, list_heads_generic, tipitaka_grep};
+use buddha_core::{extract_text, list_heads_generic};
 
 pub fn tipitaka_title_search(query: &str, limit: usize, json: bool) -> anyhow::Result<()> {
     let idx = load_or_build_tipitaka_index_cli();
@@ -178,30 +177,4 @@ pub fn tipitaka_fetch(args: &crate::Commands) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn tipitaka_search(
-    query: &str,
-    loose: bool,
-    max_results: usize,
-    offset: usize,
-    max_matches_per_file: usize,
-    json: bool,
-) -> anyhow::Result<()> {
-    let q = buddha_core::text_utils::indic_query_pattern(query, loose);
-    let results = tipitaka_grep(&tipitaka_root(), &q, usize::MAX, max_matches_per_file);
-    let (results, total) = buddha_core::paginate_grep_results(results, offset, max_results);
-    super::common::indic_grep_summary(
-        "tipitaka-fetch",
-        Some(total),
-        &q,
-        query,
-        loose,
-        &results,
-        "Use tipitaka-fetch with the file_id to get full content",
-        json,
-        super::common::SearchExtra::Structure,
-        offset,
-        serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file,"loose":loose}),
-    )
 }

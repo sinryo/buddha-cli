@@ -11,6 +11,7 @@ const PRINT_SOURCES: &[&str] = &[
 /// All unified tool names.
 const UNIFIED_TOOLS: &[&str] = &[
     "search",
+    "trace",
     "verify",
     "title_search",
     "work_catalog",
@@ -131,6 +132,7 @@ fn validate_integer_ranges(id: &Value, name: &str, args: &Value) -> Option<Value
         "headingsLimit",
         "autoFetchFiles",
         "iterations",
+        "within",
     ];
     for field in NON_NEGATIVE {
         if let Some(value) = args.get(*field) {
@@ -262,6 +264,21 @@ pub fn validate_unified_call(id: &Value, name: &str, args: &Value) -> Option<Val
         }
     }
 
+    if name == "search" && !matches!(source, Some("sat" | "jozen")) {
+        const SORTS: &[&str] = crate::server::local_search::SORTS;
+        if let Some(sort) = nonblank_arg(args, "sort").filter(|s| !SORTS.contains(s)) {
+            return Some(validation_response(
+                id.clone(),
+                name,
+                "invalid_enum_value",
+                "sort",
+                format!("Unknown sort '{sort}'. Choose one allowed value."),
+                Some(SORTS),
+                Vec::new(),
+            ));
+        }
+    }
+
     match name {
         "search" | "title_search" | "pipeline" => {
             if source.is_none() && name != "search" {
@@ -298,7 +315,7 @@ pub fn validate_unified_call(id: &Value, name: &str, args: &Value) -> Option<Val
             }
             None
         }
-        "resolve" | "tibetan_search" => require_query(id, name, args),
+        "resolve" | "tibetan_search" | "trace" => require_query(id, name, args),
         "verify" => {
             for field in ["id", "quote"] {
                 if nonblank_arg(args, field).is_none() {
@@ -420,14 +437,24 @@ pub fn validate_unified_call(id: &Value, name: &str, args: &Value) -> Option<Val
 pub use buddha_core::detect_source;
 
 // ---------------------------------------------------------------------------
-// Unified tools list (8 tools → 7 in UNIFIED_TOOLS + tibetan_search kept as-is)
+// Unified tools list (UNIFIED_TOOLS と tibetan_search)
 // ---------------------------------------------------------------------------
 
 pub fn unified_tools_list() -> Vec<Value> {
+    let mut tools = unified_tools();
+    for t in &mut tools {
+        if t["name"] == "search" {
+            crate::server::local_search::describe(&mut t["inputSchema"]["properties"]);
+        }
+    }
+    tools
+}
+
+fn unified_tools() -> Vec<Value> {
     vec![
         tool(
             "search",
-            "Search local or online corpora. Phrases cross lines; read structuredContent.text and nextActions, paginate with offset, and verify quotations.",
+            "Search local or online corpora. Read structuredContent.text and nextActions, paginate with offset, and verify quotations. If nothing matches as written, the nearest passages are returned in their place; to find where a sentence comes from, use trace.",
             json!({
                 "type": "object",
                 "properties": {
@@ -436,23 +463,36 @@ pub fn unified_tools_list() -> Vec<Value> {
                         "enum": ["all", "local", "cbeta", "tipitaka", "gretil", "sarit", "muktabodha", "shinzen", "shoku_shinzen", "kobo_zenshu", "teihon_kobo_zenshu", "research", "sat", "jozen"],
                         "description": "Omitted or local: script-selected local corpora; all: every installed local corpus."
                     },
-                    "query": {"type": "string", "minLength": 1, "description": "Phrase or regex. Plain text crosses lines/markup/variants."},
                     "loose": {"type": "boolean", "description": "Latin literals: fold marks/case."},
                     "maxResults": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20, "description": "Max files/results to return."},
                     "maxMatchesPerFile": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5, "description": "Max matches per file. Local corpora only."},
-                    "sort": {"type": "string", "enum": ["canon", "matches"], "description": "cbeta only."},
                     // SAT-specific
-                    "exact": {"type": "boolean", "description": "SAT/Jozen only (ignored for other sources): phrase search (default true)."},
-                    "rows": {"type": "integer", "minimum": 1, "maximum": 200, "description": "SAT only: number of rows."},
+                    "exact": {"type": "boolean", "description": "SAT/Jozen: phrase search (default true)."},
+                    "rows": {"type": "integer", "minimum": 1, "maximum": 200, "description": "SAT: rows."},
                     "offset": {"type":"integer","minimum":0,"default":0,"description":"Local corpora: skip this many sorted matching files."},
                     "offs": {"type": "integer", "minimum": 0, "description": "SAT result offset; alias for offset for local corpora."},
-                    "fields": {"type": "string", "description": "SAT only (ignored for other sources): fields to return."},
-                    "fq": {"type": "array", "items": {"type": "string"}, "description": "SAT only (ignored for other sources): filter queries."},
-                    "titlesOnly": {"type": "boolean", "description": "SAT only (ignored for other sources): titles only."},
-                    "autoFetch": {"type": "boolean", "description": "SAT only (ignored for other sources): auto-fetch (default false)."},
+                    "fields": {"type": "string", "description": "SAT: fields to return."},
+                    "fq": {"type": "array", "items": {"type": "string"}, "description": "SAT: filter queries."},
+                    "titlesOnly": {"type": "boolean", "description": "SAT: titles only."},
+                    "autoFetch": {"type": "boolean", "description": "SAT: auto-fetch (default false)."},
                     // Jozen-specific
                     "page": {"type": "integer", "minimum": 1, "description": "Jozen only: page number (1-based)."},
                     "maxSnippetChars": {"type": "integer", "minimum": 1, "description": "Jozen only: max snippet length."}
+                },
+                "required": ["query"]
+            }),
+        ),
+        tool(
+            "trace",
+            "Find where a passage comes from: sources, quotations and close parallels of a sentence or paragraph in the local corpora, with location, similarity, dynasty and the part covered. Tolerates different wording.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "description": "The passage to look for."},
+                    "source": {"type": "string", "description": "Corpora, comma-separated. Omitted: chosen by script."},
+                    "in": {"type": "array", "items": {"type": "string"}, "description": "Same as search."},
+                    "maxResults": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10},
+                    "sort": {"type": "string", "enum": ["similarity", "date"], "default": "similarity", "description": "date: oldest dynasty first."}
                 },
                 "required": ["query"]
             }),
@@ -492,11 +532,12 @@ pub fn unified_tools_list() -> Vec<Value> {
                 "required": ["source"]
             }),
         ),
-        tool("verify", "Verify a quote in corrected local text; exact/variant/partial/not_found and citation.", json!({
+        tool("verify", "Verify a quote in corrected local text; exact/variant/partial/not_found and citation. On a mismatch: closestInText (wording there), elsewhere (texts that have it).", json!({
             "type":"object", "properties":{
                 "id":{"type":"string","minLength":1},"quote":{"type":"string","minLength":1},
                 "lb":{"type":"string"},"lineNumber":{"type":"integer","minimum":0},
-                "source":{"type":"string"}
+                "source":{"type":"string"},
+                "includeNotes":{"type":"boolean"}
             },"required":["id","quote"]
         })),
         tool(
@@ -1154,11 +1195,15 @@ pub fn add_search_continuation(response: &mut Value, tool_name: &str, args: &Val
         });
     if total == 0 {
         let hint = if source == "cbeta" {
-            "No matches. Try shorter terms, variant or traditional characters, or another corpus. Japanese works in Taisho volumes 56–84: SAT; Kukai and Shingon ritual works: kobo_zenshu / teihon_kobo_zenshu / shinzen / shoku_shinzen."
+            "No matches. Try shorter terms, variant or traditional characters, or another corpus. Works of Taisho volumes 56–84 that are not installed: SAT; Kukai and Shingon ritual works: kobo_zenshu / teihon_kobo_zenshu / shinzen / shoku_shinzen."
         } else {
             "No matches. Try shorter terms, spelling variants, or another corpus."
         };
-        meta["hint"] = json!(hint);
+        meta["hint"] = json!(if meta.get("closest").is_some() {
+            "No match for the query as written. `closest` lists the nearest passages; verify the wording before quoting."
+        } else {
+            hint
+        });
         if meta.get("pipelineHint").is_some() {
             meta["pipelineHint"] = Value::Null;
         }
@@ -1199,6 +1244,8 @@ pub fn add_search_continuation(response: &mut Value, tool_name: &str, args: &Val
                         | "maxMatchesPerFile"
                         | "loose"
                         | "sort"
+                        | "in"
+                        | "within"
                         | "offset"
                         | "offs"
                 )
@@ -1310,6 +1357,8 @@ fn enrich_tool_response_with_text(
     }
     for key in [
         "queryMode",
+        "matchMode",
+        "totalMatches",
         "hint",
         "warnings",
         "count",
@@ -1732,7 +1781,7 @@ mod tests {
     #[test]
     fn test_unified_tools_list_count() {
         let tools = unified_tools_list();
-        assert_eq!(tools.len(), 8); // 6 model tools + tibetan_search; info/profile are opt-in
+        assert_eq!(tools.len(), 9); // 8 model tools + tibetan_search; info/profile are opt-in
         assert!(tools
             .iter()
             .all(|tool| tool["annotations"]["readOnlyHint"] == true));
@@ -1741,7 +1790,9 @@ mod tests {
             .iter()
             .all(|tool| tool["inputSchema"]["additionalProperties"] == false));
         // Local pagination adds offset schemas to search and pipeline.
-        assert!(serde_json::to_vec(&tools).unwrap().len() <= 13_000);
+        // trace and the search filters (in/within) raised the budget from 13,000.
+        let size = serde_json::to_vec(&tools).unwrap().len();
+        assert!(size <= 14_500, "{size}");
     }
 
     #[test]

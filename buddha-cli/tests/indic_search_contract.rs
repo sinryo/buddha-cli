@@ -265,7 +265,8 @@ fn missing_source_searches_available_local_corpora() {
             .as_array()
             .unwrap()
             .len(),
-        5
+        // 漢字の検索語は、大蔵経・活字叢書4種・研究資料を引く。
+        6
     );
     fs::remove_dir_all(root).unwrap();
 }

@@ -1,6 +1,10 @@
 //! Local cross-corpus operations shared by CLI and MCP. Never builds indexes or writes data.
-use crate::{path_resolver::*, print_corpus::is_print_source, text_utils::*, *};
+use crate::{article::Article, path_resolver::*, print_corpus::is_print_source, text_utils::*, *};
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 pub const LOCAL_SOURCES: &[&str] = &[
     "cbeta",
@@ -62,6 +66,199 @@ fn action(tool: &str, args: Value) -> Value {
     json!({"tool":tool,"args":args})
 }
 
+/// 一つのコーパスを引く。索引（`concord`）があればそれを使い、無ければファイルを順に読む。
+///
+/// 絞り込み（`scope`・`within`）と `relevance`・`date` の並びは、索引があるときだけ使える。
+pub fn grep_page(
+    source: &str,
+    root: &Path,
+    r: &concord::report::Request<'_>,
+) -> Result<concord::report::Page, String> {
+    if let Some(index) = concord::index::Index::open(source, root) {
+        concord::keep_fresh(source);
+        return concord::report::grep(&index, r);
+    }
+    if !r.scope.is_empty() || r.within.is_some() {
+        return Err(format!(
+            "`in` and `within` need the search index. Build it once: buddha index-rebuild --source {source}"
+        ));
+    }
+    let max_matches = r.max_matches;
+    if source == "cbeta" {
+        let pattern =
+            phrase_regex_literal(r.query, XML_PHRASE_GAP).unwrap_or_else(|| r.query.into());
+        let order = r
+            .sort
+            .and_then(|s| s.parse::<GrepOrder>().ok())
+            .unwrap_or(GrepOrder::Canon);
+        let (results, total) =
+            cbeta_grep_ordered_page(root, &pattern, r.offset, r.max_results, max_matches, order);
+        return Ok(concord::report::Page {
+            results,
+            total,
+            detail: None,
+        });
+    }
+    let hits = if let Some(c) = print_corpus::corpus(source) {
+        print_corpus_grep(c, root, r.query, usize::MAX, max_matches)
+    } else {
+        let pattern = indic_query_pattern(r.query, r.loose);
+        match source {
+            "tipitaka" => tipitaka_grep(root, &pattern, usize::MAX, max_matches),
+            "gretil" => gretil_grep(root, &pattern, usize::MAX, max_matches),
+            "sarit" => sarit_grep(root, &pattern, usize::MAX, max_matches),
+            "muktabodha" => muktabodha_grep(root, &pattern, usize::MAX, max_matches),
+            "research" => research_grep(root, &pattern, r.collection, usize::MAX, max_matches),
+            _ => return Err(format!("Unknown local source: {source}")),
+        }
+    };
+    let (results, total) = paginate_grep_results(hits, r.offset, r.max_results);
+    Ok(concord::report::Page {
+        results,
+        total,
+        detail: None,
+    })
+}
+
+/// 検索結果の1件に、その箇所を読む `fetch` の引数を付ける。
+fn with_fetch(source: &str, hit: &GrepResult) -> Value {
+    let mut v = serde_json::to_value(hit).unwrap_or_default();
+    let mut args = json!({"source":source,"id":hit.file_id,"contextBefore":2,"contextAfter":5});
+    let main = hit
+        .matches
+        .iter()
+        .find(|m| m.section.as_deref() != Some("apparatus"));
+    if let Some(m) = main.or(hit.matches.first()) {
+        if let Some(lb) = m.page_line() {
+            args["lb"] = json!(lb);
+        } else if let Some(n) = m.line_number {
+            args["lineNumber"] = json!(n);
+        }
+    }
+    v["nextAction"] = action("fetch", args);
+    v
+}
+
+/// 指定どおりの当たりが無いときに見せる、いちばん近い箇所。
+pub fn closest(source: &str, root: &Path, r: &concord::report::Request<'_>) -> Option<Value> {
+    closest_group(source, root, r).map(|(_, group)| group)
+}
+
+fn closest_group(
+    source: &str,
+    root: &Path,
+    r: &concord::report::Request<'_>,
+) -> Option<(f32, Value)> {
+    let index = concord::index::Index::open(source, root)?;
+    let found = concord::report::closest(&index, r)?;
+    let score = match found.match_mode {
+        "similar" => found.similarity.first().map_or(0.0, |s| *s as f32),
+        "near" => 0.9,
+        _ => 0.5,
+    };
+    let results: Vec<Value> = found
+        .results
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let mut v = with_fetch(source, h);
+            if let Some(s) = found.similarity.get(i) {
+                v["similarity"] = json!(s);
+            }
+            v
+        })
+        .collect();
+    let mut group = json!({
+        "source": source,
+        "matchMode": found.match_mode,
+        "totalFiles": found.total_files,
+        "results": results,
+    });
+    if !found.attested.is_empty() {
+        group["attested"] = json!(found.attested);
+    }
+    Some((score, group))
+}
+
+/// 横断検索の指定。
+#[derive(Debug, Clone, Default)]
+pub struct SearchRequest {
+    pub query: String,
+    /// `None` は文字の種類で選ぶ。`all` は全部、`cbeta,shinzen` のように並べてもよい。
+    pub source: Option<String>,
+    pub max_results: usize,
+    pub offset: usize,
+    pub loose: bool,
+    pub max_matches: usize,
+    pub sort: Option<String>,
+    pub within: Option<usize>,
+    pub scope: Vec<String>,
+}
+
+impl SearchRequest {
+    fn page(&self, offset: usize, max_results: usize) -> concord::report::Request<'_> {
+        concord::report::Request {
+            query: &self.query,
+            loose: self.loose,
+            sort: self.sort.as_deref(),
+            offset,
+            max_results,
+            max_matches: self.max_matches,
+            within: self.within,
+            scope: &self.scope,
+            collection: None,
+        }
+    }
+}
+
+/// 引く叢書を決める。指定がなければ、検索語の文字で選ぶ。
+fn select_sources(query: &str, source: Option<&str>) -> Result<Vec<&'static str>, String> {
+    let named: Vec<String> = source
+        .unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase().replace('-', "_"))
+        .filter(|s| !s.is_empty() && s != "local")
+        .collect();
+    if named.iter().any(|s| s == "all") {
+        return Ok(LOCAL_SOURCES.to_vec());
+    }
+    if !named.is_empty() {
+        return named
+            .iter()
+            .map(|n| {
+                LOCAL_SOURCES
+                    .iter()
+                    .copied()
+                    .find(|s| s == n)
+                    .ok_or_else(|| {
+                        format!(
+                            "Unknown local source: {n}. Valid: {}.",
+                            LOCAL_SOURCES.join(", ")
+                        )
+                    })
+            })
+            .collect();
+    }
+    let han = query.chars().any(|c| {
+        matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x3134f)
+    });
+    let latin = query.chars().any(|c| {
+        matches!(c as u32, 0x0041..=0x024f | 0x0900..=0x097f | 0x1e00..=0x1eff) && c.is_alphabetic()
+    });
+    // 研究資料のうち日本語の論文は J-STAGE にある。
+    let papers = han && crate::article::jstage_available();
+    Ok(LOCAL_SOURCES
+        .iter()
+        .copied()
+        .filter(|s| {
+            (!han && !latin)
+                || (han && is_cjk_source(s))
+                || (papers && *s == "research")
+                || (latin && !is_cjk_source(s))
+        })
+        .collect())
+}
+
 pub fn search_all(
     query: &str,
     explicit_all: bool,
@@ -70,79 +267,259 @@ pub fn search_all(
     loose: bool,
     max_matches: usize,
 ) -> Value {
-    let han = query
-        .chars()
-        .any(|c| matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x3134f));
-    let latin = query
-        .chars()
-        .any(|c| matches!(c as u32, 0x0041..=0x024f | 0x1e00..=0x1eff) && c.is_alphabetic());
-    let selected: Vec<_> = LOCAL_SOURCES
-        .iter()
-        .copied()
-        .filter(|s| {
-            explicit_all
-                || (!han && !latin)
-                || (han && is_cjk_source(s))
-                || (latin && !is_cjk_source(s))
+    search(&SearchRequest {
+        query: query.to_string(),
+        source: explicit_all.then(|| "all".to_string()),
+        max_results,
+        offset,
+        loose,
+        max_matches,
+        ..SearchRequest::default()
+    })
+    .unwrap_or_else(|e| json!({"query":query,"corpora":[],"skipped":[],"status":"error","error":e}))
+}
+
+const NOT_INSTALLED: &str = "Local corpus is not installed";
+const NO_PAPERS: &str = "J-STAGE papers are not installed";
+
+/// 手元の叢書をまとめて引く。
+///
+/// 当たりのある叢書は必ず1件は出し、残りの枠を順に分ける。どこにも当たりが無ければ、
+/// 語の近い所や字句の似た所を `closest` に入れて返す。
+pub fn search(q: &SearchRequest) -> Result<Value, String> {
+    let selected = select_sources(&q.query, q.source.as_deref())?;
+    let explicit = q.source.as_deref().is_some_and(|s| !s.trim().is_empty());
+    type Group = (
+        &'static str,
+        Result<Result<concord::report::Page, String>, &'static str>,
+    );
+    let groups: Vec<Group> = selected
+        .par_iter()
+        .map(|source| {
+            let path = root(source).unwrap_or_default();
+            if !path.is_dir() {
+                return (*source, Err(NOT_INSTALLED));
+            }
+            if *source == "research" && crate::article::jstage_missing(None, &q.scope) {
+                return (*source, Err(NO_PAPERS));
+            }
+            (
+                *source,
+                Ok(grep_page(source, &path, &q.page(q.offset, q.max_results))),
+            )
         })
         .collect();
-    let groups: Vec<Value> = selected.par_iter().map(|source| {
-        let path = root(source).unwrap();
-        if !path.is_dir() { return json!({"source":source,"status":"skipped","reason":"Local corpus is not installed"}); }
-        let cjk = is_cjk_source(source);
-        let pattern = if cjk { phrase_regex_literal(query, XML_PHRASE_GAP).unwrap_or_else(||query.into()) } else { indic_query_pattern(query,loose) };
-        let page_limit = max_results.min(3);
-        let (page_hits, total) = match *source {
-            "cbeta" => cbeta_grep_ordered_page(&path, &pattern, offset, page_limit, max_matches, GrepOrder::Canon),
-            _ => {
-                let hits = match *source {
-                    "tipitaka" => tipitaka_grep(&path, &pattern, usize::MAX, max_matches),
-                    "gretil" => gretil_grep(&path, &pattern, usize::MAX, max_matches),
-                    "sarit" => sarit_grep(&path, &pattern, usize::MAX, max_matches),
-                    "muktabodha" => muktabodha_grep(&path, &pattern, usize::MAX, max_matches),
-                    "research" => research_grep(&path, &pattern, None, usize::MAX, max_matches),
-                    _ => print_corpus::corpus(source).map_or_else(Vec::new, |c| {
-                        print_corpus_grep(c, &path, query, usize::MAX, max_matches)
-                    }),
-                };
-                let total = hits.len();
-                let page: Vec<GrepResult> = hits.into_iter().skip(offset).take(page_limit).collect();
-                (page, total)
-            }
-        };
-        let results: Vec<Value> = page_hits.iter().map(|hit| {
-            let mut v = serde_json::to_value(hit).unwrap();
-            let mut args = json!({"source":source,"id":hit.file_id,"contextBefore":2,"contextAfter":5});
-            if let Some(m) = hit.matches.iter().find(|m| m.section.as_deref() != Some("apparatus")) {
-                if let Some(lb) = &m.lb { args["lb"]=json!(lb); }
-                else if let Some(n) = m.line_number { args["lineNumber"]=json!(n); }
-            }
-            v["nextAction"]=action("fetch",args); v
-        }).collect();
-        json!({"source":source,"status":"ok","totalFilesMatched":total,"results":results,"nextAction":action("search",json!({"source":source,"query":query,"loose":loose}))})
-    }).collect();
-    let mut remaining = max_results;
-    let mut corpora = Vec::new();
+    let mut found = Vec::new();
     let mut skipped = Vec::new();
-    for mut group in groups {
-        if group["status"] == "skipped" {
-            skipped.push(group);
-            continue;
+    let mut skip = |source: &str, reason: &str| {
+        skipped.push(json!({"source":source,"status":"skipped","reason":reason}));
+    };
+    for (source, page) in groups {
+        match page {
+            Ok(page) => found.push((source, page?)),
+            Err(reason) => skip(source, reason),
         }
-        let results = group["results"].as_array_mut().unwrap();
-        results.truncate(remaining);
-        remaining -= results.len();
-        let shown = results.len();
-        if offset + shown < group["totalFilesMatched"].as_u64().unwrap_or(0) as usize {
-            group["nextAction"]["args"]["offset"] = json!(offset + shown);
-            group["nextAction"]["args"]["maxResults"] = json!(shown.max(1));
-            group["nextAction"]["args"]["maxMatchesPerFile"] = json!(max_matches);
-        } else {
-            group.as_object_mut().unwrap().remove("nextAction");
+    }
+    let by_script = matches!(
+        q.source.as_deref().map(str::trim),
+        None | Some("" | "local")
+    );
+    if by_script && !selected.contains(&"research") {
+        skip("research", NO_PAPERS);
+    }
+    let shares = share_out(
+        &found
+            .iter()
+            .map(|(_, p)| p.results.len())
+            .collect::<Vec<_>>(),
+        q.max_results,
+    );
+    let mut corpora = Vec::new();
+    for ((source, page), take) in found.iter().zip(shares) {
+        let results: Vec<Value> = page
+            .results
+            .iter()
+            .take(take)
+            .map(|h| with_fetch(source, h))
+            .collect();
+        let mut group =
+            json!({"source":source,"status":"ok","totalFilesMatched":page.total,"results":results});
+        if let Some(d) = &page.detail {
+            let detail = serde_json::to_value(d).unwrap_or_default();
+            if let (Some(g), Some(d)) = (group.as_object_mut(), detail.as_object()) {
+                g.extend(d.clone());
+            }
+        }
+        if q.offset + take < page.total {
+            let mut args = json!({"source":source,"query":q.query,"loose":q.loose,"offset":q.offset + take,"maxResults":q.max_results.clamp(1, 20),"maxMatchesPerFile":q.max_matches});
+            if let Some(sort) = &q.sort {
+                args["sort"] = json!(sort);
+            }
+            if let Some(within) = q.within {
+                args["within"] = json!(within);
+            }
+            if !q.scope.is_empty() {
+                args["in"] = json!(q.scope);
+            }
+            group["nextAction"] = action("search", args);
         }
         corpora.push(group);
     }
-    json!({"query":query,"corpora":corpora,"skipped":skipped,"nextActions":[action("search",json!({"source":"sat","query":query})),action("search",json!({"source":"jozen","query":query})),action("tibetan_search",json!({"query":query}))],"note":"Online corpora are searched separately (SAT / Jozen / Tibetan):"})
+    let mut out = json!({"query":q.query,"corpora":corpora,"skipped":skipped});
+    if q.offset == 0 && found.iter().all(|(_, p)| p.total == 0) {
+        let mut near: Vec<(f32, Value)> = selected
+            .par_iter()
+            .filter_map(|s| closest_group(s, &root(s)?, &q.page(0, q.max_results.clamp(1, 5))))
+            .collect();
+        near.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if !near.is_empty() {
+            out["closest"] = json!(near.into_iter().map(|n| n.1).collect::<Vec<_>>());
+        }
+    }
+    // 叢書を名指しした検索には、ほかの叢書の案内を付けない。
+    if !explicit || q.source.as_deref() == Some("all") || q.source.as_deref() == Some("local") {
+        out["nextActions"] = json!([
+            action("search", json!({"source":"sat","query":q.query})),
+            action("search", json!({"source":"jozen","query":q.query})),
+            action("tibetan_search", json!({"query":q.query}))
+        ]);
+        out["note"] = json!("Online corpora are searched separately (SAT / Jozen / Tibetan):");
+    }
+    Ok(out)
+}
+
+/// 文章の出典と類句を、手元の叢書から探す。
+///
+/// 部分だけを引いている文献も拾い、検索文のどこに当たるかを `queryPart` に示す。
+pub fn trace(
+    text: &str,
+    source: Option<&str>,
+    scope: &[String],
+    max_results: usize,
+    by_date: bool,
+) -> Result<Value, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("invalid argument: text is empty".into());
+    }
+    let wanted = concord::meta::Scope::parse(scope);
+    let selected = select_sources(text, source)?;
+    let mut missing: Vec<&str> = Vec::new();
+    let mut opened = Vec::new();
+    for s in &selected {
+        let papers_gone = *s == "research" && crate::article::jstage_missing(None, scope);
+        let Some(path) = root(s).filter(|p| p.is_dir() && !papers_gone) else {
+            continue;
+        };
+        match concord::index::Index::open(s, &path) {
+            Some(i) => opened.push(i),
+            None => missing.push(s),
+        }
+    }
+    if opened.is_empty() && missing.is_empty() {
+        let what = match selected[..] {
+            ["research"] if crate::article::jstage_missing(None, scope) => "J-STAGE".into(),
+            _ => selected.join(", "),
+        };
+        return Err(format!("{what} data unavailable; not installed"));
+    }
+    if opened.is_empty() {
+        return Err("trace needs the search index. Build it once: buddha index-rebuild".into());
+    }
+    struct Found {
+        passage: concord::passage::Passage,
+        source: usize,
+        year: i32,
+    }
+    let mut found: Vec<Found> = opened
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(source, index)| {
+            let wanted = wanted.clone().installed(&index.source);
+            let passages = concord::passage::trace(index, text, &wanted, 5000);
+            passages.into_iter().map(move |passage| Found {
+                year: concord::meta::year(index.author(passage.doc)).unwrap_or(i32::MAX),
+                source,
+                passage,
+            })
+        })
+        .collect();
+    // 一致の度合いは5%刻みで見る。同じくらいなら、古いもの、叢書の順。
+    let step = |f: &Found| -(f.passage.similarity * 20.0).round() as i32;
+    let age = |f: &Found| (f.year, f.source, f.passage.start);
+    found.sort_by_key(|f| {
+        let (year, source, start) = age(f);
+        if by_date {
+            (year, step(f), source, start)
+        } else {
+            (step(f), year, source, start)
+        }
+    });
+    let row = |f: &Found| {
+        let index = &opened[f.source];
+        let context = concord::report::context_for(index, text);
+        let row = concord::report::passage_row(index, &f.passage, context);
+        let mut v = with_fetch(&index.source, &row);
+        v["source"] = json!(index.source);
+        v["similarity"] = json!(concord::report::round(f.passage.similarity));
+        v["queryPart"] = json!(concord::passage::original_part(text, f.passage.covers));
+        if let Some((name, _)) = concord::meta::era(index.author(f.passage.doc)) {
+            v["era"] = json!(name);
+        }
+        v
+    };
+    // 引用した側に埋もれないよう、字句の近い最も古い箇所は、一覧から漏れても別に示す。
+    let near = found.iter().enumerate();
+    let near = near.filter(|(_, f)| f.year != i32::MAX && f.passage.similarity >= 0.85);
+    let oldest = near
+        .min_by_key(|(_, f)| age(f))
+        .filter(|(i, _)| *i >= max_results)
+        .map(|(_, f)| row(f));
+    found.truncate(max_results);
+    let mut parts: Vec<(String, usize)> = Vec::new();
+    if found.is_empty() {
+        for index in &opened {
+            parts.extend(concord::passage::attested_parts(index, text, 3));
+        }
+        parts.sort_by_key(|p| std::cmp::Reverse(p.0.chars().count()));
+        parts.truncate(5);
+    }
+    let mut out = json!({
+        "text": text,
+        "passages": found.par_iter().map(row).collect::<Vec<_>>(),
+    });
+    if let Some(oldest) = oldest {
+        out["oldest"] = oldest;
+    }
+    if !parts.is_empty() {
+        out["attested"] = json!(parts
+            .into_iter()
+            .map(|(text, count)| json!({"text":text,"count":count}))
+            .collect::<Vec<_>>());
+    }
+    if !missing.is_empty() {
+        out["notIndexed"] = json!(missing);
+    }
+    Ok(out)
+}
+
+/// 表示の枠を叢書に分ける。一巡ごとに1件ずつ配るので、件数の多い叢書が独占しない。
+fn share_out(available: &[usize], total: usize) -> Vec<usize> {
+    let mut out = vec![0; available.len()];
+    let mut left = total;
+    while left > 0 {
+        let before = left;
+        for (n, have) in out.iter_mut().zip(available) {
+            if left > 0 && *n < *have {
+                *n += 1;
+                left -= 1;
+            }
+        }
+        if left == before {
+            break;
+        }
+    }
+    out
 }
 
 /// Run multiple local searches concurrently in a single process over shared memory-mapped indexes.
@@ -155,7 +532,7 @@ pub fn batch_search(
 ) -> Value {
     let single_source = source.and_then(|s| {
         let norm = s.trim().to_ascii_lowercase().replace('-', "_");
-        if norm.is_empty() || norm == "all" || norm == "local" {
+        if norm.is_empty() || norm == "all" || norm == "local" || norm.contains(',') {
             None
         } else {
             Some(norm)
@@ -166,88 +543,49 @@ pub fn batch_search(
     let items: Vec<Value> = queries
         .par_iter()
         .map(|query| {
-            if let Some(ref src) = single_source {
-                let Some(path) = root(src) else {
-                    return json!({"query":query,"source":src,"status":"error","error":format!("Unknown local source: {src}")});
-                };
-                if !path.is_dir() {
-                    return json!({"query":query,"source":src,"status":"skipped","reason":"Local corpus is not installed","totalFilesMatched":0,"results":[]});
-                }
-                let cjk = is_cjk_source(src);
-                let pattern = if cjk {
-                    phrase_regex_literal(query, XML_PHRASE_GAP).unwrap_or_else(|| query.clone())
-                } else {
-                    indic_query_pattern(query, loose)
-                };
-                let (page_hits, total) = match src.as_str() {
-                    "cbeta" => cbeta_grep_ordered_page(
-                        &path,
-                        &pattern,
-                        0,
-                        max_results,
-                        max_matches_per_file,
-                        GrepOrder::Canon,
-                    ),
-                    _ => {
-                        let hits = match src.as_str() {
-                            "tipitaka" => {
-                                tipitaka_grep(&path, &pattern, usize::MAX, max_matches_per_file)
-                            }
-                            "gretil" => {
-                                gretil_grep(&path, &pattern, usize::MAX, max_matches_per_file)
-                            }
-                            "sarit" => {
-                                sarit_grep(&path, &pattern, usize::MAX, max_matches_per_file)
-                            }
-                            "muktabodha" => {
-                                muktabodha_grep(&path, &pattern, usize::MAX, max_matches_per_file)
-                            }
-                            "research" => research_grep(
-                                &path,
-                                &pattern,
-                                None,
-                                usize::MAX,
-                                max_matches_per_file,
-                            ),
-                            _ => print_corpus::corpus(src).map_or_else(Vec::new, |c| {
-                                print_corpus_grep(c, &path, query, usize::MAX, max_matches_per_file)
-                            }),
-                        };
-                        let total = hits.len();
-                        let page = hits.into_iter().take(max_results).collect();
-                        (page, total)
+            let request = SearchRequest {
+                query: query.clone(),
+                source: source.map(str::to_string),
+                max_results,
+                loose,
+                max_matches: max_matches_per_file,
+                ..SearchRequest::default()
+            };
+            let Some(ref src) = single_source else {
+                return search(&request).unwrap_or_else(
+                    |e| json!({"query":query,"status":"error","error":e,"corpora":[],"skipped":[]}),
+                );
+            };
+            let Some(path) = root(src) else {
+                return json!({"query":query,"source":src,"status":"error","error":format!("Unknown local source: {src}")});
+            };
+            if !path.is_dir() {
+                return json!({"query":query,"source":src,"status":"skipped","reason":NOT_INSTALLED,"totalFilesMatched":0,"results":[]});
+            }
+            match grep_page(src, &path, &request.page(0, max_results)) {
+                Ok(page) => {
+                    let results: Vec<Value> =
+                        page.results.iter().map(|h| with_fetch(src, h)).collect();
+                    let mut item = json!({"query":query,"source":src,"status":"ok","totalFilesMatched":page.total,"results":results});
+                    if let Some(d) = page.detail {
+                        item["matchMode"] = json!(d.match_mode);
+                        item["totalMatches"] = json!(d.total_matches);
                     }
-                };
-                let results: Vec<Value> = page_hits
-                    .iter()
-                    .map(|hit| {
-                        let mut v = serde_json::to_value(hit).unwrap();
-                        let mut args = json!({"source":src,"id":hit.file_id,"contextBefore":2,"contextAfter":5});
-                        if let Some(m) = hit
-                            .matches
-                            .iter()
-                            .find(|m| m.section.as_deref() != Some("apparatus"))
-                        {
-                            if let Some(lb) = &m.lb {
-                                args["lb"] = json!(lb);
-                            } else if let Some(n) = m.line_number {
-                                args["lineNumber"] = json!(n);
-                            }
+                    if page.total == 0 {
+                        if let Some((_, near)) = closest_group(src, &path, &request.page(0, max_results.clamp(1, 3))) {
+                            item["closest"] = json!([near]);
                         }
-                        v["nextAction"] = action("fetch", args);
-                        v
-                    })
-                    .collect();
-                json!({"query":query,"source":src,"status":"ok","totalFilesMatched":total,"results":results})
-            } else {
-                search_all(query, explicit_all, max_results, 0, loose, max_matches_per_file)
+                    }
+                    item
+                }
+                Err(e) => json!({"query":query,"source":src,"status":"error","error":e}),
             }
         })
         .collect();
 
     json!({
         "batchCount": queries.len(),
-        "source": single_source.as_deref().unwrap_or(if explicit_all { "all" } else { "local" }),
+        "source": single_source.as_deref().or(source.filter(|s| s.contains(','))).unwrap_or(if explicit_all { "all" } else { "local" }),
         "batchResults": items
     })
 }
@@ -714,7 +1052,7 @@ pub fn outline_local(
 }
 
 /// 漢字の句検索をする手元の叢書か。
-fn is_cjk_source(source: &str) -> bool {
+pub fn is_cjk_source(source: &str) -> bool {
     source == "cbeta" || is_print_source(source)
 }
 
@@ -724,6 +1062,7 @@ fn is_plain_text_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("txt") || e.eq_ignore_ascii_case("md"))
 }
 
+#[derive(Clone)]
 struct Document {
     source: String,
     id: String,
@@ -733,15 +1072,56 @@ struct Document {
     citation: String,
     biblio: Option<ShinzenBibliography>,
     include_notes: bool,
+    chars: OnceLock<Vec<TextChar>>,
+    /// `<lb>` ごと、行の頭ごとの、それより前の字数。
+    lb_counts: OnceLock<Vec<Option<usize>>>,
+    line_counts: OnceLock<Vec<Option<usize>>>,
 }
+
+impl Document {
+    /// 表示の本文の、照合に使う字。
+    fn chars(&self) -> &[TextChar] {
+        self.chars.get_or_init(|| chars(&self.text))
+    }
+
+    /// 本文の `at` バイト目より前にある字数。
+    fn chars_before(&self, at: usize) -> usize {
+        self.chars().partition_point(|c| (c.0 as usize) < at)
+    }
+}
+
+/// 続けて読まれる大きな本文を、動き続ける process の中で取っておく。
+fn recent_document(
+    key: (PathBuf, std::time::SystemTime, bool),
+    read: impl FnOnce() -> Result<Document, String>,
+) -> Result<Arc<Document>, String> {
+    type Key = (PathBuf, std::time::SystemTime, bool);
+    static RECENT: Mutex<VecDeque<(Key, Arc<Document>)>> = Mutex::new(VecDeque::new());
+    const SMALL: usize = 200 << 10;
+    const TOTAL: usize = 16 << 20;
+    if let Some(hit) = RECENT.lock().unwrap().iter().find(|e| e.0 == key) {
+        return Ok(hit.1.clone());
+    }
+    let doc = Arc::new(read()?);
+    if concord::is_resident() && (SMALL..TOTAL).contains(&doc.xml.len()) {
+        let mut recent = RECENT.lock().unwrap();
+        recent.retain(|e| e.0 .0 != key.0 || e.0 .2 != key.2);
+        recent.push_front((key, doc.clone()));
+        while recent.iter().map(|e| e.1.xml.len()).sum::<usize>() > TOTAL {
+            recent.pop_back();
+        }
+    }
+    Ok(doc)
+}
+
 fn document(id: &str, source: Option<&str>) -> Result<Document, String> {
-    document_with_options(id, source, false)
+    document_with_options(id, source, false).map(Arc::unwrap_or_clone)
 }
 fn document_with_options(
     id: &str,
     source: Option<&str>,
     include_notes: bool,
-) -> Result<Document, String> {
+) -> Result<Arc<Document>, String> {
     let source = source_for_id(id, source)?;
     if !LOCAL_SOURCES.contains(&source.as_str()) {
         return Err("Only local corpora are supported".into());
@@ -759,6 +1139,35 @@ fn document_with_options(
     }
     let path =
         local_path(&source, &page_id).ok_or_else(|| format!("{source} text not found: {id}"))?;
+    let read = || read_document(id, source, page_id, path.clone(), include_notes);
+    match std::fs::metadata(&path).and_then(|m| m.modified()) {
+        Ok(at) if corpus.is_none() => recent_document((path.clone(), at, include_notes), read)
+            .map(|doc| named_document(doc, id)),
+        _ => read().map(Arc::new),
+    }
+}
+
+/// 取っておいた本文は、別の書き方の ID で開いたものかもしれない。
+fn named_document(doc: Arc<Document>, id: &str) -> Arc<Document> {
+    if doc.id == id {
+        return doc;
+    }
+    let mut doc = Arc::unwrap_or_clone(doc);
+    if doc.citation == doc.id {
+        doc.citation = id.to_string();
+    }
+    doc.id = id.to_string();
+    Arc::new(doc)
+}
+
+fn read_document(
+    id: &str,
+    source: String,
+    page_id: String,
+    path: PathBuf,
+    include_notes: bool,
+) -> Result<Document, String> {
+    let corpus = print_corpus::corpus(&source);
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     let xml = decode_xml_bytes(&bytes);
     let text = body_text_opts(
@@ -783,9 +1192,11 @@ fn document_with_options(
             None => corpus.bibliography(&volume, &page),
         })
     });
-    let citation = biblio
-        .as_ref()
-        .map_or_else(|| page_id.clone(), |b| b.citation.clone());
+    let citation = match (&biblio, Article::parse(&xml)) {
+        (Some(b), _) => b.citation.clone(),
+        (None, Some(article)) if source == "research" => article.citation(None),
+        _ => page_id.clone(),
+    };
     Ok(Document {
         source,
         id: page_id,
@@ -795,6 +1206,9 @@ fn document_with_options(
         citation,
         biblio,
         include_notes,
+        chars: OnceLock::new(),
+        lb_counts: OnceLock::new(),
+        line_counts: OnceLock::new(),
     })
 }
 
@@ -934,6 +1348,13 @@ pub fn fetch_local_with_options(
             }
         }
     }
+    if let Some(article) = Article::parse(&doc.xml).filter(|_| doc.source == "research") {
+        // 返した文字の範囲が、ファイルの何行目から何行目に当たるか。
+        let before = |n: usize| text.chars().take(n).filter(|c| *c == '\n').count();
+        let first = line.map_or(1, |n| n.saturating_sub(options.context_before).max(1));
+        let page = article.printed(first + before(start), first + before(end));
+        cite = article.citation(page.as_deref());
+    }
     let mut result = json!({"id":id,"status":"ok","source":doc.source,"text":body,"citation":cite,"preferredCitation":cite,"matchedId":doc.id,"sourcePath":doc.path,"totalLength":total,"returnedStart":start,"returnedEnd":end,"truncated":end<total});
     if let (Some(corpus), Some(b)) = (print_corpus::corpus(&doc.source), &doc.biblio) {
         let raw_img = extract_shinzen_graphic_url(&doc.xml);
@@ -1023,10 +1444,28 @@ pub fn cbeta_range_for_slice(
 }
 
 // Keep original byte positions while folding exactly the same character groups as phrase search.
-fn chars(text: &str) -> Vec<(usize, char, char)> {
+/// 本文での位置（バイト）、字、照合用に畳んだ字。
+type TextChar = (u32, char, char);
+
+fn chars(text: &str) -> Vec<TextChar> {
     let mut out = Vec::new();
     let mut iter = text.char_indices().peekable();
     while let Some((offset, ch)) = iter.next() {
+        let offset = offset as u32;
+        // 漢字・仮名・英数字は一字で決まり、合成も分解も要らない。
+        let alone =
+            matches!(ch as u32, 0..=0x7f | 0x3000..=0x9fff | 0xfdd0..=0xfdef | 0x20000..=0x2f7ff);
+        if alone
+            && !iter
+                .peek()
+                .is_some_and(|(_, c)| unicode_normalization::char::is_combining_mark(*c))
+        {
+            if ch.is_alphanumeric() {
+                let folded = crate::text_utils::cjk_canonical_char(ch);
+                out.push((offset, ch, folded.to_lowercase().next().unwrap_or(folded)));
+            }
+            continue;
+        }
         let mut cluster = ch.to_string();
         while iter
             .peek()
@@ -1094,21 +1533,110 @@ fn prefix_count(doc: &Document, raw_end: usize) -> usize {
     .len()
 }
 
-/// Match the display text while ignoring annotated reading aids, as phrase search does.
-fn verification_chars(doc: &Document) -> Vec<(usize, char, char)> {
-    let original = chars(&doc.text);
-    if !is_print_source(&doc.source) {
-        return original;
+/// 元のファイルの各位置までの字数（`prefix_count`）を、まとめて求めたもの。
+struct PrefixCounts<'a> {
+    doc: &'a Document,
+    at: &'a [usize],
+    known: &'a [Option<usize>],
+}
+
+impl<'a> PrefixCounts<'a> {
+    fn at_lb(doc: &'a Document, at: &'a [usize]) -> Self {
+        let known = doc.lb_counts.get_or_init(|| Self::count(doc, at));
+        Self { doc, at, known }
     }
-    static SKIP_RE: OnceLock<regex::Regex> = OnceLock::new();
-    let skip = SKIP_RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?s)<(?:note|rdg|sic|add|metamark)\b[^>]*>.*?</(?:note|rdg|sic|add|metamark)>",
-        )
-        .unwrap()
+
+    fn at_lines(doc: &'a Document, at: &'a [usize]) -> Self {
+        let known = doc.line_counts.get_or_init(|| Self::count(doc, at));
+        Self { doc, at, known }
+    }
+
+    fn count(doc: &Document, at: &[usize]) -> Vec<Option<usize>> {
+        // 活字叢書の頁は小さく、校訂が目印をまたいで当たることもあるので、一つずつ数える。
+        if is_print_source(&doc.source) {
+            vec![None; at.len()]
+        } else {
+            let plain = is_plain_text_path(&doc.path);
+            crate::line_counts::before(
+                &doc.xml,
+                at,
+                plain,
+                |x| body_text_opts(&doc.source, &doc.id, x, plain, doc.include_notes),
+                |s| chars(s).len(),
+            )
+        }
+    }
+
+    /// `count` 字目を含む、最後の位置の番号。
+    fn last_within(&self, count: usize) -> Option<usize> {
+        let mut index = 0..self.at.len();
+        // 位置の列に対する二分探索。
+        while !index.is_empty() {
+            let mid = index.start + index.len() / 2;
+            let n = self.known[mid].unwrap_or_else(|| prefix_count(self.doc, self.at[mid]));
+            if n <= count {
+                index.start = mid + 1;
+            } else {
+                index.end = mid;
+            }
+        }
+        index.start.checked_sub(1)
+    }
+}
+
+/// Match the display text while ignoring annotated reading aids, as phrase search does.
+/// 割注・傍注（`<note>`）は `include_notes` のときだけ照合の対象にする。
+fn verification_chars(doc: &Document, include_notes: bool) -> Cow<'_, [TextChar]> {
+    // 本文に現れない非文字で、読み飛ばす範囲を挟む。
+    const OPEN: char = '\u{FDD0}';
+    const CLOSE: char = '\u{FDD1}';
+    let original = doc.chars();
+    if !is_print_source(&doc.source) {
+        return original.into();
+    }
+    static SKIP_RES: OnceLock<[regex::Regex; 2]> = OnceLock::new();
+    // 割注の中の別のタグで閉じたと見なさないよう、要素ごとに同じ名前の終了タグまでを取る。
+    let [skip_notes, keep_notes] = SKIP_RES.get_or_init(|| {
+        let build = |names: &[&str]| {
+            let elements: Vec<_> = names
+                .iter()
+                .map(|n| format!(r"<{n}(?:\s(?:[^>]*[^>/])?)?>.*?</{n}\s*>"))
+                .collect();
+            regex::Regex::new(&format!("(?s){}", elements.join("|"))).unwrap()
+        };
+        [
+            build(&["note", "rdg", "sic", "add", "metamark"]),
+            build(&["rdg", "sic", "add", "metamark"]),
+        ]
     });
-    let clean = skip.replace_all(&doc.xml, "");
-    let filtered = body_text(&doc.source, &doc.id, &clean, false);
+    let skip = if include_notes {
+        keep_notes
+    } else {
+        skip_notes
+    };
+    let marked = skip.replace_all(&doc.xml, |c: &regex::Captures| {
+        format!("{OPEN}{}{CLOSE}", &c[0])
+    });
+    let marked = body_text(&doc.source, &doc.id, &marked, false);
+    let mut skipped = Vec::with_capacity(original.len());
+    let mut depth = 0usize;
+    for part in marked.split_inclusive([OPEN, CLOSE]) {
+        skipped.extend(chars(part).into_iter().map(|(_, ch, _)| (ch, depth > 0)));
+        match part.chars().next_back() {
+            Some(OPEN) => depth += 1,
+            Some(CLOSE) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if skipped.len() == original.len() && skipped.iter().zip(original).all(|(s, o)| s.0 == o.1) {
+        return original
+            .iter()
+            .zip(skipped)
+            .filter_map(|(o, (_, skip))| (!skip).then_some(*o))
+            .collect();
+    }
+    // 校訂（corrections.json）が範囲をまたいで当たり、印の位置で対応が取れない頁。
+    let filtered = body_text(&doc.source, &doc.id, &skip.replace_all(&doc.xml, ""), false);
     let mut cursor = 0;
     let mut out = Vec::new();
     for (_, ch, folded) in chars(&filtered) {
@@ -1116,13 +1644,77 @@ fn verification_chars(doc: &Document) -> Vec<(usize, char, char)> {
             cursor += 1;
         }
         if cursor == original.len() {
-            return original;
+            return original.into();
         }
         out.push((original[cursor].0, ch, folded));
         cursor += 1;
     }
-    out
+    out.into()
 }
+
+/// `verification_chars` の列の中での一致（長さ、本文側の終わり、引用側の終わり）。
+type QuoteMatch = (usize, usize, usize);
+
+/// 引用の全文一致、なければ最長の部分一致を選ぶ。
+/// 指定の範囲で始まるもの、字の違いが少ないもの、前にあるものの順で採る。
+fn best_match(
+    doc: &Document,
+    t: &[TextChar],
+    q: &[TextChar],
+    requested: Option<(usize, usize)>,
+) -> (QuoteMatch, MatchRank) {
+    // 最長共通部分列。引用に出る字だけを追い、直前の字で続いていた長さ（引用側の位置, 長さ）を持つ。
+    let mut places: HashMap<char, Vec<usize>> = HashMap::new();
+    for (j, qc) in q.iter().enumerate() {
+        places.entry(qc.2).or_default().push(j);
+    }
+    let mut prev: Vec<(usize, usize)> = Vec::new();
+    let mut cur: Vec<(usize, usize)> = Vec::new();
+    let mut best = (0, 0, 0);
+    let mut full_matches = Vec::new();
+    for (i, tc) in t.iter().enumerate() {
+        cur.clear();
+        if let Some(at) = places.get(&tc.2) {
+            let mut before = prev.iter().peekable();
+            for &j in at {
+                while before.next_if(|p| p.0 + 1 < j).is_some() {}
+                let run = before
+                    .peek()
+                    .filter(|p| p.0 + 1 == j)
+                    .map_or(1, |p| p.1 + 1);
+                cur.push((j, run));
+                if run == q.len() {
+                    full_matches.push((q.len(), i + 1, j + 1));
+                }
+                if run > best.0 {
+                    best = (run, i + 1, j + 1);
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let rank = |m: &QuoteMatch| {
+        let (len, end, qend) = *m;
+        let start = t.get(end - len).map_or(0, |c| c.0 as usize);
+        let outside = len == q.len()
+            && requested.is_some_and(|(from, to)| {
+                let n = doc.chars_before(start);
+                n < from || n >= to
+            });
+        let differences = (0..len)
+            .filter(|k| t[end - len + k].1 != q[qend - len + k].1)
+            .count();
+        (Reverse(len), outside, differences, start)
+    };
+    full_matches
+        .iter()
+        .map(|m| (*m, rank(m)))
+        .min_by_key(|(_, r)| *r)
+        .unwrap_or_else(|| (best, rank(&best)))
+}
+
+/// 小さいほど良い一致。長さ（逆順）、指定の範囲の外か、字の違いの数、本文での位置。
+type MatchRank = (Reverse<usize>, bool, usize, usize);
 
 pub fn verify(
     id: &str,
@@ -1142,12 +1734,259 @@ pub fn verify_with_options(
     source: Option<&str>,
     include_notes: bool,
 ) -> Result<Value, String> {
+    let mut result = verify_in(id, quote, lb, line, source, include_notes)?;
+    let outside = in_another_work(id, &result);
+    if outside {
+        result["locationMismatch"] = json!(true);
+    }
+    if !outside && matches!(result["status"].as_str(), Some("exact" | "variant")) {
+        return Ok(result);
+    }
+    let source = result["source"].as_str().unwrap_or("").to_string();
+    let own = local_path(&source, result["id"].as_str().unwrap_or(id))
+        .map(|p| match source.as_str() {
+            "research" => research_id_for_path(&research_root(), &p),
+            _ => stem_from(&p),
+        })
+        .unwrap_or_default();
+    let Some(index) = concord::open(&source) else {
+        return Ok(result);
+    };
+    let mut own = match is_print_source(&source) {
+        true => result["id"].as_str().unwrap_or(id).to_string(),
+        false => own,
+    };
+    if let Some(part) = other_part(&index, id, &own, quote) {
+        result = verify_in(&part, quote, lb, line, Some(&source), include_notes)?;
+        if matches!(result["status"].as_str(), Some("exact" | "variant")) {
+            return Ok(result);
+        }
+        own = part;
+    } else if outside {
+        return Ok(result);
+    }
+    if point_to_source(&index, &own, quote, &mut result) {
+        mark_mismatch(&mut result, &source, lb, line);
+    }
+    Ok(result)
+}
+
+/// 作品 ID を指定したのに、同じ頁に載る別の作品の行で一致したか。
+fn in_another_work(given: &str, result: &Value) -> bool {
+    let source = result["source"].as_str().unwrap_or("");
+    let Some(corpus) = print_corpus::corpus(source) else {
+        return false;
+    };
+    let catalog = corpus.catalog();
+    let page = corpus.parse_page_id(result["id"].as_str().unwrap_or(""));
+    let line = result["location"]["lineNumber"].as_u64();
+    let (Some(wanted), Some((volume, page)), Some(line)) = (catalog.work(given), page, line) else {
+        return false;
+    };
+    let found = catalog.work_at(&volume, &page.to_string(), Some(line as usize));
+    found.is_some_and(|w| w.id != wanted.id)
+}
+
+/// 何冊にも分かれた経典（`T0220`）や、作品 ID（`KDTW0020`）で、引用のある冊・頁。
+fn other_part(
+    index: &concord::index::Index,
+    given: &str,
+    own: &str,
+    quote: &str,
+) -> Option<String> {
+    let whole = match print_corpus::corpus(&index.source) {
+        Some(corpus) => corpus.catalog().work(given)?.id.clone(),
+        None => {
+            let lettered = |s: &str| {
+                s.chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_lowercase())
+            };
+            if index.source != "cbeta" || !lettered(own) || lettered(given) {
+                return None;
+            }
+            let number = own.trim_end_matches(|c: char| c.is_ascii_lowercase());
+            let canon: String = number
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .collect();
+            format!("{canon}{}", number.rsplit_once('n')?.1)
+        }
+    };
+    let scope = concord::meta::Scope::parse(&[whole]);
+    let doc = concord::passage::exact_in(index, quote, &scope, 1)
+        .next()
+        .or_else(|| concord::passage::similar(index, quote, &scope, 1, 0.6).pop())?
+        .doc;
+    let id = index.doc(doc).id.to_string();
+    (id != own).then_some(id)
+}
+
+/// 引用が指定の本文に無いとき、その本文でいちばん近い箇所と、同じ文・よく似た文のある文献を添える。
+/// 索引の本文では全文が一致していて、結果を改めたら `true`。
+fn point_to_source(
+    index: &concord::index::Index,
+    own: &str,
+    quote: &str,
+    result: &mut Value,
+) -> bool {
+    use concord::passage::{exact, similar};
+    let doc_at = |at: u32| index.span(index.span_index(at as usize)).doc;
+    let is_own = |doc: u32| index.doc(doc).id.eq_ignore_ascii_case(own);
+    // 索引を作った後に直された本文は、索引の字句で判定しない。
+    let is_current = |p: &concord::passage::Passage| {
+        [p.doc, doc_at(p.end - 1)]
+            .iter()
+            .all(|d| concord::is_current(index, *d))
+    };
+    let same = exact(index, quote, 2_000);
+    let in_text = same
+        .iter()
+        .find(|p| is_own(p.doc) || is_own(doc_at(p.end - 1)))
+        .filter(|p| is_current(p));
+    if in_text.is_some_and(|p| accept(index, own, quote, p, result)) {
+        return true;
+    }
+    let row = |p: &concord::passage::Passage| {
+        let hit = concord::report::passage_row(index, p, 24);
+        let with_action = with_fetch(&index.source, &hit);
+        let mut v = json!({
+            "id": hit.file_id,
+            "title": hit.title,
+            "similarity": concord::report::round(p.similarity),
+            "nextAction": with_action["nextAction"],
+        });
+        if let Some(m) = hit.matches.first() {
+            v["text"] = json!(m.highlight);
+            v["context"] = json!(m.context);
+            for (key, value) in [
+                ("lb", json!(m.lb)),
+                ("lineNumber", json!(m.line_number)),
+                ("matchedIn", json!(m.matched_in)),
+            ] {
+                if !value.is_null() {
+                    v[key] = value;
+                }
+            }
+        }
+        v
+    };
+    let here = concord::meta::Scope::parse(&[own.to_string()]);
+    if let Some(p) = in_text
+        .cloned()
+        .or_else(|| similar(index, quote, &here, 1, 0.6).pop())
+        .filter(is_current)
+    {
+        result["closestInText"] = row(&p);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let others: Vec<Value> = same
+        .into_iter()
+        .chain(similar(index, quote, &Default::default(), 4, 0.75))
+        .filter(|p| !is_own(p.doc) && seen.insert(p.doc))
+        .take(3)
+        .map(|p| row(&p))
+        .collect();
+    if !others.is_empty() {
+        result["elsewhere"] = json!(others);
+    }
+    false
+}
+
+/// 次の頁へ続く引用や、字体の違いが多い引用は、索引の本文でなら全文が一致する。
+/// 本文（割注・異読でない）との一致なら、照合の結果をそれに改める。
+fn accept(
+    index: &concord::index::Index,
+    own: &str,
+    quote: &str,
+    p: &concord::passage::Passage,
+    result: &mut Value,
+) -> bool {
+    let hit = concord::report::passage_row(index, p, 0);
+    let Some(m) = hit.matches.first().filter(|m| m.matched_in.is_none()) else {
+        return false;
+    };
+    let (text, wanted) = (chars(&m.highlight), chars(quote));
+    // 割注を挟む箇所などは一字ずつ対応しないので、違いは挙げない。
+    let differences: Vec<Value> = if text.len() == wanted.len() {
+        text.iter()
+            .zip(&wanted)
+            .filter(|(t, q)| t.1 != q.1)
+            .map(|(t, q)| json!({"quote":q.1.to_string(),"text":t.1.to_string()}))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let exact = text.len() == wanted.len() && differences.is_empty();
+    let mut out = json!({
+        "id": result["id"],
+        "source": result["source"],
+        "quote": quote,
+        "status": if exact { "exact" } else { "variant" },
+        "differences": differences,
+        "text": m.highlight,
+        "matchedQuote": wanted.iter().map(|c| c.1).collect::<String>(),
+    });
+    if !result["includeNotes"].is_null() {
+        out["includeNotes"] = json!(true);
+    }
+    let citation = if let Some(lb) = &m.lb {
+        let end = m.lb_end.as_ref().unwrap_or(lb);
+        out["location"] = json!({"lbStart":lb,"lbEnd":end,"lineNumber":m.line_number});
+        cbeta_citation(own, lb, Some(end))
+    } else {
+        out["location"] = json!({"lineNumber":m.line_number});
+        if let Some(page) = &m.printed_page {
+            out["location"]["printedPage"] = json!(page);
+        }
+        // 論文の題名の欄は、頁までの出典になっている。
+        let article = m.printed_page.as_ref().map(|_| hit.title.clone());
+        hit.biblio.as_ref().map(|b| b.citation.clone()).or(article)
+    };
+    let citation = citation.unwrap_or_else(|| own.to_string());
+    out["citation"] = json!(citation);
+    out["preferredCitation"] = json!(citation);
+    let first = &index.doc(p.doc).id;
+    let last = &index
+        .doc(index.span(index.span_index(p.end as usize - 1)).doc)
+        .id;
+    if first != last {
+        out["spansPages"] = json!([first, last]);
+    }
+    *result = out;
+    true
+}
+
+/// 指定された行と、見つかった行が違うことを知らせる。
+fn mark_mismatch(result: &mut Value, source: &str, lb: Option<&str>, line: Option<usize>) {
+    let loc = &result["location"];
+    let lb_mismatch = |wanted: &str| {
+        if is_print_source(source) {
+            loc["lineNumber"].as_u64() != wanted.parse().ok()
+        } else {
+            loc["lbStart"].as_str() != Some(wanted)
+        }
+    };
+    if lb.is_some_and(lb_mismatch)
+        || line.is_some_and(|n| loc["lineNumber"].as_u64() != Some(n as u64))
+    {
+        result["locationMismatch"] = json!(true);
+    }
+}
+
+fn verify_in(
+    id: &str,
+    quote: &str,
+    lb: Option<&str>,
+    line: Option<usize>,
+    source: Option<&str>,
+    include_notes: bool,
+) -> Result<Value, String> {
     let doc = document_with_options(id, source, include_notes)?;
     let q = chars(quote);
     if q.is_empty() {
         return Err("quote must contain searchable characters".into());
     }
-    let t = verification_chars(&doc);
     let markers = lb_markers(&doc.xml);
     let requested = if let Some(wanted) = lb {
         markers.iter().position(|(_, s)| s == wanted).map(|i| {
@@ -1191,43 +2030,15 @@ pub fn verify_with_options(
     } else {
         None
     };
-    // Longest common substring, O(body * quote), with bounded auxiliary memory.
-    let mut prev = vec![0; q.len() + 1];
-    let mut best = (0, 0, 0);
-    let mut full_matches = Vec::new();
-    for (i, tc) in t.iter().enumerate() {
-        let mut cur = vec![0; q.len() + 1];
-        for (j, qc) in q.iter().enumerate() {
-            if tc.2 == qc.2 {
-                cur[j + 1] = prev[j] + 1;
-                if cur[j + 1] == q.len() {
-                    full_matches.push((q.len(), i + 1, j + 1));
-                }
-                if cur[j + 1] > best.0 {
-                    best = (cur[j + 1], i + 1, j + 1);
-                }
-            }
-        }
-        prev = cur;
-    }
-    let differences = |candidate: &&(usize, usize, usize)| {
-        (0..q.len())
-            .filter(|k| t[candidate.1 - q.len() + k].1 != q[*k].1)
-            .count()
-    };
-    if let Some(candidate) = full_matches.iter().min_by_key(differences) {
-        best = *candidate;
-    }
-    if let Some((from, to)) = requested {
-        if let Some(candidate) = full_matches
-            .iter()
-            .filter(|(_, end, _)| {
-                let n = chars(&doc.text[..t[end - q.len()].0]).len();
-                n >= from && n < to
-            })
-            .min_by_key(differences)
-        {
-            best = *candidate;
+    let mut t = verification_chars(&doc, include_notes);
+    let (mut best, rank) = best_match(&doc, &t, &q, requested);
+    if include_notes && is_print_source(&doc.source) {
+        // 割注を挟んで続く本文の句は、割注を飛び越えた列でしか一致しない。良いほうを採る。
+        let without_notes = verification_chars(&doc, false);
+        let (candidate, candidate_rank) = best_match(&doc, &without_notes, &q, requested);
+        if candidate_rank < rank {
+            t = without_notes;
+            best = candidate;
         }
     }
     let (len, end, qend) = best;
@@ -1255,12 +2066,19 @@ pub fn verify_with_options(
     }
     let start = end - len;
     let qs = qend - len;
-    let a = t[start].0;
-    let b = if end < t.len() {
-        t[end].0
+    let a = t[start].0 as usize;
+    let mut b = if end < t.len() {
+        t[end].0 as usize
     } else {
         doc.text.len()
     };
+    if is_print_source(&doc.source) {
+        // 句の直後にある割注（表示は〔 〕）や、次の行の頭の送り仮名まで取り込まない。
+        let last = t[end - 1].0 as usize;
+        if let Some(stop) = doc.text[last..b].find(['〔', '\n']) {
+            b = last + stop;
+        }
+    }
     let passage = doc.text[a..b].trim_end_matches(|c: char| {
         !c.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(c)
     });
@@ -1291,13 +2109,11 @@ pub fn verify_with_options(
             .collect::<String>());
         result["contextAfter"] = json!(doc.text[b..].chars().take(30).collect::<String>());
     }
-    let start_count = chars(&doc.text[..a]).len();
-    let end_count = chars(&doc.text[..b]).len().saturating_sub(1);
-    let markers = lb_markers(&doc.xml);
-    let at = |count| {
-        let i = markers.partition_point(|(p, _)| prefix_count(&doc, *p) <= count);
-        i.checked_sub(1).map(|i| markers[i].clone())
-    };
+    let start_count = doc.chars_before(a);
+    let end_count = doc.chars_before(b).saturating_sub(1);
+    let starts: Vec<usize> = markers.iter().map(|m| m.0).collect();
+    let lines = PrefixCounts::at_lb(&doc, &starts);
+    let at = |count| Some(markers[lines.last_within(count)?].clone());
     let first = at(start_count);
     let last = at(end_count);
     let mut citation = doc.citation.clone();
@@ -1321,19 +2137,17 @@ pub fn verify_with_options(
         let starts = std::iter::once(0)
             .chain(doc.xml.match_indices('\n').map(|(p, _)| p + 1))
             .collect::<Vec<_>>();
-        let at = |count| {
-            starts
-                .partition_point(|p| prefix_count(&doc, *p) <= count)
-                .max(1)
-        };
-        result["location"] = json!({"lineNumber":at(start_count),"lineEnd":at(end_count)});
+        let lines = PrefixCounts::at_lines(&doc, &starts);
+        let at = |count| lines.last_within(count).map_or(1, |i| i + 1);
+        let (from, to) = (at(start_count), at(end_count));
+        result["location"] = json!({"lineNumber":from,"lineEnd":to});
+        if let Some(article) = Article::parse(&doc.xml) {
+            let page = article.printed(from, to);
+            citation = article.citation(page.as_deref());
+            result["location"]["printedPage"] = json!(page);
+        }
     }
-    let loc = &result["location"];
-    if lb.is_some_and(|s| loc["lbStart"].as_str() != Some(s))
-        || line.is_some_and(|n| loc["lineNumber"].as_u64() != Some(n as u64))
-    {
-        result["locationMismatch"] = json!(true);
-    }
+    mark_mismatch(&mut result, &doc.source, lb, line);
     result["citation"] = json!(citation);
     result["preferredCitation"] = json!(citation);
     Ok(result)
@@ -1356,7 +2170,133 @@ fn preview(raw: &str, cjk: bool) -> String {
     truncate_chars(&text.split_whitespace().collect::<Vec<_>>().join(" "), 160)
 }
 
+/// 検索結果の1件を、位置と前後の文、読むための命令で示す。
+fn render_hit(h: &Value, source: &str) -> String {
+    let mut out = format!(
+        "{}  {}\n",
+        h["file_id"].as_str().unwrap_or(""),
+        h["title"].as_str().unwrap_or("")
+    );
+    for m in h["matches"].as_array().into_iter().flatten() {
+        let lb = m["lb"].as_str().map(|lb| {
+            m["lb_end"]
+                .as_str()
+                .filter(|end| *end != lb)
+                .map_or_else(|| lb.to_string(), |end| format!("{lb}-{end}"))
+        });
+        let line = m["line_number"].as_u64().map(|n| format!("L{n}"));
+        let page = m["printedPage"].as_str().map(|p| format!("p.{p}"));
+        let kind = m["matchedIn"].as_str().map(|k| format!("[{k}]"));
+        let at: Vec<String> = [lb, line, page, kind].into_iter().flatten().collect();
+        out.push_str(&format!(
+            "  {} | {}\n",
+            at.join(" "),
+            preview(m["context"].as_str().unwrap_or(""), is_cjk_source(source))
+        ));
+    }
+    out.push_str(&format!("  fetch: {}\n", render_action(&h["nextAction"])));
+    out
+}
+
+fn render_action(action: &Value) -> String {
+    action["command"]
+        .as_str()
+        .map_or_else(|| action.to_string(), str::to_owned)
+}
+
+/// 件数の内訳と、引き方についての注記。
+pub fn render_detail(g: &Value) -> String {
+    let mut out = String::new();
+    for (key, label) in [("divisions", "by division"), ("eras", "by era")] {
+        let list: Vec<String> = g[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| format!("{} {}", f["name"].as_str().unwrap_or(""), f["files"]))
+            .collect();
+        if !list.is_empty() {
+            out.push_str(&format!("{label}: {}\n", list.join(", ")));
+        }
+    }
+    if g["ignoredDiacritics"] == true {
+        out.push_str("note: no exact spelling found; diacritics were ignored\n");
+    }
+    out
+}
+
+/// `closest` の中身。
+pub fn render_closest(groups: &Value) -> String {
+    let mut out = String::new();
+    for g in groups.as_array().into_iter().flatten() {
+        let source = g["source"].as_str().unwrap_or("");
+        let how = match g["matchMode"].as_str() {
+            Some("near") => "words close together",
+            Some("same-text") => "words in the same text",
+            _ => "similar wording",
+        };
+        let hits = g["results"].as_array().map_or(&[][..], Vec::as_slice);
+        if !hits.is_empty() {
+            out.push_str(&format!("# closest in {source} ({how})\n"));
+        }
+        for h in hits {
+            if let Some(s) = h["similarity"].as_f64() {
+                out.push_str(&format!("{:.0}% ", s * 100.0));
+            }
+            out.push_str(&render_hit(h, source));
+        }
+        out.push_str(&render_attested(&g["attested"], source));
+    }
+    out
+}
+
+fn render_attested(parts: &Value, source: &str) -> String {
+    let list: Vec<String> = parts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| format!("{} ({})", a["text"].as_str().unwrap_or(""), a["count"]))
+        .collect();
+    if list.is_empty() {
+        String::new()
+    } else {
+        format!("# attested parts in {source}: {}\n", list.join(", "))
+    }
+}
+
 pub fn render(value: &Value) -> String {
+    if let Some(passages) = value["passages"].as_array() {
+        let mut out = String::new();
+        if passages.is_empty() {
+            out.push_str("No source or parallel passage found.\n");
+        }
+        let oldest = value.get("oldest");
+        for (p, is_oldest) in passages
+            .iter()
+            .map(|p| (p, false))
+            .chain(oldest.map(|p| (p, true)))
+        {
+            if is_oldest {
+                out.push_str("Oldest close match:\n");
+            }
+            let source = p["source"].as_str().unwrap_or("");
+            out.push_str(&format!(
+                "{:.0}%  {}\n",
+                p["similarity"].as_f64().unwrap_or(0.0) * 100.0,
+                [Some(source), p["era"].as_str()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("  "),
+            ));
+            out.push_str(&render_hit(p, source));
+            out.push_str(&format!(
+                "  covers: {}\n\n",
+                p["queryPart"].as_str().unwrap_or("")
+            ));
+        }
+        out.push_str(&render_attested(&value["attested"], "local corpora"));
+        return out;
+    }
     if let Some(batch) = value["batchResults"].as_array() {
         let mut out = format!(
             "# batch-search ({} queries, source: {})\n",
@@ -1375,15 +2315,14 @@ pub fn render(value: &Value) -> String {
                     q,
                     total
                 ));
-                if let Some(hits) = item["results"].as_array() {
-                    for h in hits {
-                        out.push_str(&format!(
-                            "  {}  {}\n",
-                            h["file_id"].as_str().unwrap_or(""),
-                            h["title"].as_str().unwrap_or("")
-                        ));
-                    }
+                if let Some(error) = item["error"].as_str() {
+                    out.push_str(&format!("error: {error}\n"));
                 }
+                let source = item["source"].as_str().unwrap_or("");
+                for h in item["results"].as_array().into_iter().flatten() {
+                    out.push_str(&render_hit(h, source));
+                }
+                out.push_str(&render_closest(&item["closest"]));
             }
         }
         return out;
@@ -1441,59 +2380,22 @@ pub fn render(value: &Value) -> String {
                 g["source"].as_str().unwrap_or(""),
                 g["totalFilesMatched"]
             ));
-            if let Some(hits) = g["results"].as_array() {
-                for h in hits {
-                    out.push_str(&format!(
-                        "{}  {}\n",
-                        h["file_id"].as_str().unwrap_or(""),
-                        h["title"].as_str().unwrap_or("")
-                    ));
-                    if let Some(ms) = h["matches"].as_array() {
-                        for m in ms {
-                            out.push_str(&format!(
-                                "  {} {} | {}\n",
-                                m["lb"]
-                                    .as_str()
-                                    .map(|lb| {
-                                        let end = m["lb_end"].as_str().filter(|end| *end != lb);
-                                        end.map(|end| format!("{lb}-{end}"))
-                                            .unwrap_or_else(|| lb.to_string())
-                                    })
-                                    .unwrap_or_default(),
-                                m["line_number"]
-                                    .as_u64()
-                                    .map(|n| format!("L{n}"))
-                                    .unwrap_or_default(),
-                                preview(
-                                    m["context"].as_str().unwrap_or(""),
-                                    g["source"].as_str().is_some_and(is_cjk_source)
-                                )
-                            ));
-                        }
-                    }
-                    out.push_str(&format!(
-                        "  fetch: {}\n",
-                        h["nextAction"]["command"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| h["nextAction"].to_string())
-                    ));
-                }
+            out.push_str(&render_detail(g));
+            let source = g["source"].as_str().unwrap_or("");
+            for h in g["results"].as_array().into_iter().flatten() {
+                out.push_str(&render_hit(h, source));
             }
             if !g["nextAction"].is_null() {
-                out.push_str(&format!(
-                    "continue: {}\n",
-                    g["nextAction"]["command"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| g["nextAction"].to_string())
-                ));
+                out.push_str(&format!("continue: {}\n", render_action(&g["nextAction"])));
             }
         }
+        out.push_str(&render_closest(&value["closest"]));
         for g in value["skipped"].as_array().into_iter().flatten() {
             out.push_str(&format!("skipped {}: {}\n", g["source"], g["reason"]));
         }
-        out.push_str("Online corpora are searched separately (SAT / Jozen / Tibetan):\n");
+        if value["nextActions"].is_array() {
+            out.push_str("Online corpora are searched separately (SAT / Jozen / Tibetan):\n");
+        }
         for action in value["nextActions"].as_array().into_iter().flatten() {
             out.push_str(&format!(
                 "  {}\n",

@@ -293,6 +293,66 @@ fn mcp_stdio_exposes_and_runs_shared_operations() {
 }
 
 #[test]
+fn verify_matches_print_corpus_notes_only_when_included() {
+    let c = Corpus::new();
+    fs::write(
+        c.0.join("SHINZEN/kunten_tei_xml/volume_13_page_006.xml"),
+        "<TEI><text><body><lb n=\"12\"/>六大<note type=\"warichu\">〔謂地水<add>ト</add>火風<choice><sic>室</sic><corr>空</corr></choice>識無〕</note>無礙<lb n=\"13\"/>常瑜伽<add>ナリ</add><note place=\"side\">〔右一〕</note></body></text></TEI>",
+    )
+    .unwrap();
+    let verify = |quote: &str, extra: &[&str]| {
+        let mut args = vec!["verify", "--id", "SZ13p0006", "--quote", quote, "--json"];
+        args.extend(extra);
+        c.json(&args)["result"]["_meta"].clone()
+    };
+    // 本文は割注を飛び越えて続き、示す箇所も割注の中の同じ字に引きずられない。
+    let v = verify("六大無礙常瑜伽", &[]);
+    assert_eq!(v["status"], "exact", "{v}");
+    let v = verify("無礙", &[]);
+    assert_eq!(v["status"], "exact", "{v}");
+    assert_eq!(v["text"], "無礙");
+    let v = verify("六大", &[]);
+    assert_eq!(v["text"], "六大", "{v}");
+    // 最後の字の送り仮名は残す。
+    let v = verify("常瑜伽", &[]);
+    assert_eq!(v["text"], "常瑜伽ナリ", "{v}");
+    let v = verify("六大無礙常瑜伽", &["--include-notes"]);
+    assert_eq!(v["status"], "exact", "{v}");
+    // 割注は、指定がなければ照合せず、指定して照合する次の一手を返す。
+    let v = verify("地水火風空識", &[]);
+    assert_eq!(v["status"], "not_found", "{v}");
+    let next = v["nextActions"][0]["command"].as_str().unwrap();
+    assert!(next.contains("--include-notes"), "{v}");
+    let v = verify("地水火風空識", &["--include-notes"]);
+    assert_eq!(v["status"], "exact", "{v}");
+    assert_eq!(v["location"]["lineNumber"], 12);
+    let v = verify("右一", &["--include-notes", "--line-number", "13"]);
+    assert_eq!(v["status"], "exact", "{v}");
+    assert_eq!(v["location"]["lineNumber"], 13);
+    assert!(v["locationMismatch"].is_null(), "{v}");
+    let v = verify("右一", &["--include-notes", "--lb", "13"]);
+    assert!(v["locationMismatch"].is_null(), "{v}");
+    // 一字違う句も、割注の所で切れない。
+    let v = verify("六大無礙常瑜迦", &["--include-notes"]);
+    assert_eq!(v["matchedQuote"], "六大無礙常瑜", "{v}");
+
+    // 割注に同じ句や異体字の句があっても、割注を挟む本文の一致を捨てない。
+    fs::write(
+        c.0.join("SHINZEN/kunten_tei_xml/volume_13_page_006.xml"),
+        "<TEI><text><body><lb n=\"1\"/><note>〔応無所住〕</note>甲<lb n=\"2\"/>應無<note>〔注〕</note>所住<lb n=\"3\"/><add>レ</add>乙<note>〔應無所住〕</note></body></text></TEI>",
+    )
+    .unwrap();
+    let v = verify("應無所住", &["--include-notes"]);
+    assert_eq!(v["status"], "exact", "{v}");
+    assert_eq!(v["location"]["lineNumber"], 2);
+    assert_eq!(v["location"]["lineEnd"], 2);
+    assert_eq!(v["text"], "應無〔注〕所住");
+    let v = verify("應無所住", &["--include-notes", "--line-number", "3"]);
+    assert_eq!(v["location"]["lineNumber"], 3, "{v}");
+    assert!(v["locationMismatch"].is_null(), "{v}");
+}
+
+#[test]
 fn verify_uses_corrections_ignores_reading_aids_and_honours_repeated_locations() {
     let c = Corpus::new();
     fs::write(c.0.join("SHINZEN/kunten_tei_xml/volume_13_page_006.xml"),"<TEI><text><body><lb n=\"12\"/>六大<add>ハ</add>無<metamark>二</metamark>礙</body></text></TEI>").unwrap();

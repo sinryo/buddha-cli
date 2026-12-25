@@ -8,13 +8,6 @@ use buddha_core::{
     cbeta_citation, extract_cbeta_juan_plain, extract_cbeta_plain_from_xml, list_heads_cbeta,
 };
 
-/// Pattern actually handed to the matcher: literal queries become markup/line-break
-/// tolerant phrases; regex input (and the displayed `searchPattern`) stays as compiled.
-pub(crate) fn cbeta_match_pattern(raw: &str, compiled: &str) -> String {
-    buddha_core::text_utils::phrase_regex_literal(raw, buddha_core::text_utils::XML_PHRASE_GAP)
-        .unwrap_or_else(|| compiled.to_string())
-}
-
 pub fn cbeta_title_search(query: &str, limit: usize, json: bool) -> anyhow::Result<()> {
     let json_path = buddha_core::path_resolver::cache_dir().join("cbeta-index.json");
     if let Some(bin_hits) = buddha_core::fast_search::search_index_bin_best_match(
@@ -26,7 +19,7 @@ pub fn cbeta_title_search(query: &str, limit: usize, json: bool) -> anyhow::Resu
     ) {
         let common_ids: Vec<&str> = buddha_core::common_titles::common_title_matches(query)
             .into_iter()
-            .filter(|c| c.local)
+            .filter(|c| c.is_local())
             .map(|c| c.id)
             .collect();
         let common_entries = if common_ids.is_empty() {
@@ -63,7 +56,7 @@ pub fn cbeta_title_search(query: &str, limit: usize, json: bool) -> anyhow::Resu
     // merely contain the name.
     let common: Vec<_> = buddha_core::common_titles::common_title_matches(query)
         .into_iter()
-        .filter(|c| c.local)
+        .filter(|c| c.is_local())
         .filter_map(|c| idx.iter().find(|e| e.id == c.id))
         .collect();
     if !common.is_empty() {
@@ -349,14 +342,19 @@ pub fn cbeta_pipeline(args: &crate::Commands) -> anyhow::Result<()> {
     {
         let root = cbeta_root();
         let q = compile_query(query, FuzzyMode::CjkVariant, false, false).0;
-        let (results, total) = buddha_core::cbeta_grep_ordered_page(
+        let page = buddha_core::operations::grep_page(
+            "cbeta",
             &root,
-            &cbeta_match_pattern(query, &q),
-            *offset,
-            *max_results,
-            *max_matches_per_file,
-            buddha_core::GrepOrder::Canon,
-        );
+            &buddha_core::concord::report::Request {
+                query,
+                offset: *offset,
+                max_results: *max_results,
+                max_matches: *max_matches_per_file,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("invalid argument: {e}"))?;
+        let (results, total) = (page.results, page.total);
         let mut summary = buddha_core::grep_page_heading(*offset, total, results.len());
         summary.push_str("\n\n");
         let mut suggestions: Vec<serde_json::Value> = Vec::new();
@@ -586,35 +584,4 @@ pub fn cbeta_pipeline(args: &crate::Commands) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn cbeta_search(
-    query: &str,
-    max_results: usize,
-    offset: usize,
-    max_matches_per_file: usize,
-    order: buddha_core::GrepOrder,
-    json: bool,
-) -> anyhow::Result<()> {
-    let q = compile_query(query, FuzzyMode::CjkVariant, false, false).0;
-    let (results, total) = buddha_core::cbeta_grep_ordered_page(
-        &cbeta_root(),
-        &cbeta_match_pattern(query, &q),
-        offset,
-        max_results,
-        max_matches_per_file,
-        order,
-    );
-    super::common::corpus_grep_summary(
-        "cbeta-fetch",
-        Some(total),
-        &q,
-        query,
-        &results,
-        "Use cbeta-fetch with the file_id and recommended parts to get full content",
-        json,
-        super::common::SearchExtra::RecommendedParts,
-        offset,
-        serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file,"sort": match order { buddha_core::GrepOrder::Canon => "canon", buddha_core::GrepOrder::Matches => "matches", buddha_core::GrepOrder::Smart => "smart" }}),
-    )
 }

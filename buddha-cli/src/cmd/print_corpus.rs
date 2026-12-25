@@ -1,15 +1,15 @@
 //! 活字叢書（真言宗全書・続真言宗全書・弘法大師全集二版）の CLI。
 //! どの叢書も同じ引数と同じ応答を使い、違いは [`PrintCorpus`] だけが持つ。
 
+use super::local_search::{LocalSearch, RefineArgs};
 use crate::regex_utils::{apply_highlight, FuzzyMode};
 use crate::{slice_text_cli, SliceArgs};
 use buddha_core::operations::corrected_lines;
 use buddha_core::path_resolver::resolve_page_image;
 use buddha_core::print_corpus::{parse_page_stem, PrintCorpus};
 use buddha_core::{
-    extract_shinzen_graphic_url, load_page_corrections, print_corpus_grep,
-    search_shinzen_work_catalog, shinzen_work_agent_view, shinzen_work_start_fetch_id,
-    ShinzenWorkEntry,
+    extract_shinzen_graphic_url, load_page_corrections, search_shinzen_work_catalog,
+    shinzen_work_agent_view, shinzen_work_start_fetch_id, ShinzenWorkEntry,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -87,9 +87,9 @@ pub struct FetchArgs {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct SearchArgs {
-    /// Query. Plain text (or `A|B`) is a phrase that ignores okurigana, return marks,
-    /// punctuation, line breaks and CJK variants (白文 such as 六大無礙常瑜伽 works);
-    /// text with other regex syntax is a regex over each extracted line.
+    /// Query. A phrase ignores okurigana, return marks, punctuation, line and page breaks and CJK
+    /// variants (白文 such as 六大無礙常瑜伽 works). `A B` finds the words near each other,
+    /// `A|B` either, `-C` excludes; other regex syntax is a regex over the running text.
     #[arg(long)]
     pub query: String,
     /// Maximum number of files to return
@@ -101,9 +101,27 @@ pub struct SearchArgs {
     /// Maximum matches per file
     #[arg(long, default_value_t = 5)]
     pub max_matches_per_file: usize,
+    #[command(flatten)]
+    pub refine: RefineArgs,
     /// Output JSON
     #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
     pub json: bool,
+}
+
+impl SearchArgs {
+    pub fn local_search(&self, corpus: &PrintCorpus, json: bool) -> LocalSearch {
+        LocalSearch {
+            source: corpus.source.to_string(),
+            query: self.query.clone(),
+            loose: false,
+            max_results: self.max_results,
+            offset: self.offset,
+            max_matches_per_file: self.max_matches_per_file,
+            collection: None,
+            refine: self.refine.clone(),
+            json,
+        }
+    }
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -179,22 +197,25 @@ pub fn run(
     match command {
         PrintCommand::TitleSearch(a) => title_search(corpus, &a.query, a.limit, json),
         PrintCommand::Fetch(a) => fetch(corpus, a, json),
-        PrintCommand::Search(a) => search(
-            corpus,
-            &a.query,
-            a.max_results,
-            a.offset,
-            a.max_matches_per_file,
-            json,
-        ),
-        PrintCommand::Pipeline(a) => search(
-            corpus,
-            &a.query,
-            a.max_results,
-            a.offset,
-            a.max_matches_per_file,
-            json,
-        ),
+        PrintCommand::Search(a) => {
+            print!("{}", a.local_search(corpus, json).run()?);
+            Ok(())
+        }
+        PrintCommand::Pipeline(a) => {
+            let search = LocalSearch {
+                source: corpus.source.to_string(),
+                query: a.query.clone(),
+                loose: false,
+                max_results: a.max_results,
+                offset: a.offset,
+                max_matches_per_file: a.max_matches_per_file,
+                collection: None,
+                refine: RefineArgs::default(),
+                json,
+            };
+            print!("{}", search.run()?);
+            Ok(())
+        }
         PrintCommand::WorkCatalog(a) => work_catalog(corpus, a, json),
         PrintCommand::Corrections(_) => corrections(corpus, json),
     }
@@ -242,62 +263,6 @@ fn title_search(corpus: &PrintCorpus, query: &str, limit: usize, json: bool) -> 
         })
         .collect();
     super::common::print_title_search(&hits, json, super::common::TitleIdSource::EntryId, true)
-}
-
-fn search(
-    corpus: &PrintCorpus,
-    query: &str,
-    max_results: usize,
-    offset: usize,
-    max_matches_per_file: usize,
-    json: bool,
-) -> anyhow::Result<()> {
-    print!(
-        "{}",
-        search_to_string(
-            corpus,
-            query,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json
-        )?
-    );
-    Ok(())
-}
-
-/// 常駐 process からも使う、検索結果の組み立て。
-pub fn search_to_string(
-    corpus: &PrintCorpus,
-    query: &str,
-    max_results: usize,
-    offset: usize,
-    max_matches_per_file: usize,
-    json: bool,
-) -> anyhow::Result<String> {
-    // Search every page, then cut, so the text view can say how many matched.
-    let results = print_corpus_grep(
-        corpus,
-        &corpus.tei_root(),
-        query,
-        usize::MAX,
-        max_matches_per_file,
-    );
-    let (results, total) = buddha_core::paginate_grep_results(results, offset, max_results);
-    let fetch = format!("{}-fetch", corpus.slug);
-    super::common::corpus_grep_summary_to_string(
-        &fetch,
-        Some(total),
-        query,
-        query,
-        &results,
-        &format!("Use {fetch} with id + lineNumber for context"),
-        json,
-        super::common::SearchExtra::None,
-        None,
-        offset,
-        json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file}),
-    )
 }
 
 /// 頁の範囲が確定していない作品 ID では、エラーにせず書誌を示して終える。

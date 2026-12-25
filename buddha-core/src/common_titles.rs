@@ -3,7 +3,8 @@
 //! Title indexes only see full canonical titles (妙法蓮華經, 大毘盧遮那成佛神變加持經),
 //! so everyday names such as 法華経 or 大日経 rank commentaries first. Every local ID
 //! below was checked against the `<title level="m">` of the bundled CBETA XML
-//! (2026-10-20); `local: false` entries (Taishō vols. 56–84) are read through SAT.
+//! (2026-10-20); `local: false` entries (Taishō vols. 56–84) are read through SAT unless
+//! they have been imported (`CommonTitle::is_local`).
 
 use crate::text_utils::fold_cjk_variants;
 
@@ -13,6 +14,13 @@ pub struct CommonTitle {
     pub title: &'static str,
     /// Present in local CBETA (`cbeta-fetch`); otherwise use SAT / SHINZEN.
     pub local: bool,
+}
+
+impl CommonTitle {
+    /// 手元で読めるか。56〜84巻は、SAT から取り込んであれば読める。
+    pub fn is_local(&self) -> bool {
+        self.local || crate::path_resolver::resolve_cbeta_path_direct(self.id).is_some()
+    }
 }
 
 const fn t(names: &'static [&'static str], id: &'static str, title: &'static str) -> CommonTitle {

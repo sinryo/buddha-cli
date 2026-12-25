@@ -3,8 +3,7 @@ use crate::{
     decode_xml_bytes, load_or_build_sarit_index_cli, resolve_sarit_path_cli, slice_text_cli,
     SliceArgs,
 };
-use buddha_core::path_resolver::sarit_root;
-use buddha_core::{extract_text_opts, list_heads_generic, sarit_grep};
+use buddha_core::{extract_text_opts, list_heads_generic};
 
 pub fn sarit_title_search(query: &str, limit: usize, json: bool) -> anyhow::Result<()> {
     let idx = load_or_build_sarit_index_cli();
@@ -130,30 +129,4 @@ pub fn sarit_fetch(args: &crate::Commands) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn sarit_search(
-    query: &str,
-    loose: bool,
-    max_results: usize,
-    offset: usize,
-    max_matches_per_file: usize,
-    json: bool,
-) -> anyhow::Result<()> {
-    let q = buddha_core::text_utils::indic_query_pattern(query, loose);
-    let results = sarit_grep(&sarit_root(), &q, usize::MAX, max_matches_per_file);
-    let (results, total) = buddha_core::paginate_grep_results(results, offset, max_results);
-    super::common::indic_grep_summary(
-        "sarit-fetch",
-        Some(total),
-        &q,
-        query,
-        loose,
-        &results,
-        "Use sarit-fetch with the file_id to get full content",
-        json,
-        super::common::SearchExtra::None,
-        offset,
-        serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file,"loose":loose}),
-    )
 }

@@ -87,13 +87,18 @@ fn resolve_title_candidates_fast(
     use_sanskrit: bool,
 ) -> Vec<(f32, serde_json::Value)> {
     let json_path = buddha_core::path_resolver::cache_dir().join(json_name);
-    if let Some(hits) = buddha_core::fast_search::search_index_bin_best_match(
-        &json_path,
-        q,
-        limit_per_source,
-        use_sanskrit,
-        validator,
-    ) {
+    let hits = if source == "research" && !buddha_core::article::jstage_available() {
+        None
+    } else {
+        buddha_core::fast_search::search_index_bin_best_match(
+            &json_path,
+            q,
+            limit_per_source,
+            use_sanskrit,
+            validator,
+        )
+    };
+    if let Some(hits) = hits {
         return format_title_candidates(
             source,
             hits.into_iter()
@@ -118,7 +123,7 @@ fn resolve_title_candidates_fast(
 pub(crate) fn common_title_candidate(
     c: &buddha_core::common_titles::CommonTitle,
 ) -> serde_json::Value {
-    if c.local {
+    if c.is_local() {
         json!({
             "source": "cbeta",
             "id": c.id,
@@ -134,7 +139,7 @@ pub(crate) fn common_title_candidate(
             "title": c.title,
             "score": 1.0,
             "fetch": {"tool": "sat_search", "args": {"query": c.title}},
-            "note": "Taishō vols. 56–84 are not in local CBETA: read via SAT, or SHINZEN for Shingon works",
+            "note": "this Taishō vols. 56–84 work has not been imported: read via SAT, or SHINZEN for Shingon works",
             "resolvedBy": "common-name"
         })
     }
@@ -495,7 +500,7 @@ pub(crate) fn resolve(
             }
         }
         if candidates.is_empty() {
-            summary.push_str("0 candidates. Try a shorter title, variant or traditional characters, or another corpus; Japanese works in Taisho volumes 56–84: SAT; Shingon works: shinzen-work-catalog.\n");
+            summary.push_str("0 candidates. Try a shorter title, variant or traditional characters, or another corpus; works of Taisho volumes 56–84 that are not installed: SAT; Shingon works: shinzen-work-catalog.\n");
         }
 
         let meta = json!({
@@ -528,7 +533,7 @@ pub(crate) fn resolve(
             }
         }
         if candidates.is_empty() {
-            println!("0 candidates. Try a shorter title, variant or traditional characters, or another corpus; Japanese works in Taisho volumes 56–84: SAT; Shingon works: shinzen-work-catalog.");
+            println!("0 candidates. Try a shorter title, variant or traditional characters, or another corpus; works of Taisho volumes 56–84 that are not installed: SAT; Shingon works: shinzen-work-catalog.");
         }
     }
     Ok(())

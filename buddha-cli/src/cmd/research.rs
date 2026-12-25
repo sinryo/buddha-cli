@@ -3,8 +3,7 @@ use crate::{
     decode_xml_bytes, load_or_build_research_index_cli, resolve_research_path_cli, slice_text_cli,
     SliceArgs,
 };
-use buddha_core::path_resolver::research_root;
-use buddha_core::{extract_text_opts, list_heads_generic, research_grep};
+use buddha_core::{extract_text_opts, list_heads_generic};
 
 pub fn research_title_search(
     query: &str,
@@ -12,6 +11,7 @@ pub fn research_title_search(
     limit: usize,
     json: bool,
 ) -> anyhow::Result<()> {
+    super::local_search::require_papers(collection, &[])?;
     let idx = load_or_build_research_index_cli();
     let filtered: Vec<buddha_core::IndexEntry>;
     let slice: &[buddha_core::IndexEntry] =
@@ -185,46 +185,4 @@ pub fn research_fetch(args: &crate::Commands) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn research_search(
-    query: &str,
-    collection: Option<&str>,
-    loose: bool,
-    max_results: usize,
-    offset: usize,
-    max_matches_per_file: usize,
-    json: bool,
-) -> anyhow::Result<()> {
-    let q = buddha_core::text_utils::indic_query_pattern(query, loose);
-    let results = research_grep(
-        &research_root(),
-        &q,
-        collection,
-        usize::MAX,
-        max_matches_per_file,
-    );
-    let (results, total) = buddha_core::paginate_grep_results(results, offset, max_results);
-    let mut cont = serde_json::json!({
-        "query": query,
-        "maxResults": max_results,
-        "maxMatchesPerFile": max_matches_per_file,
-        "loose": loose
-    });
-    if let Some(col) = collection.filter(|s| !s.trim().is_empty()) {
-        cont["collection"] = serde_json::json!(col);
-    }
-    super::common::indic_grep_summary(
-        "research-fetch",
-        Some(total),
-        &q,
-        query,
-        loose,
-        &results,
-        "Use research-fetch with the RS:... file_id to read the full content",
-        json,
-        super::common::SearchExtra::None,
-        offset,
-        cont,
-    )
 }

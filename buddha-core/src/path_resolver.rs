@@ -30,6 +30,12 @@ pub fn buddha_home() -> PathBuf {
     new_dir
 }
 
+/// これまでに SAT から引いた、大正蔵56〜84巻の本文（`scripts/import-sat-cache.py` が作る）。
+/// 形も置き方も CBETA の XML と同じで、`cbeta` の続きとして扱う。
+pub fn sat_texts_root() -> PathBuf {
+    std::env::var_os("BUDDHA_SAT_DIR").map_or_else(|| buddha_home().join("SAT"), PathBuf::from)
+}
+
 pub fn cbeta_root() -> PathBuf {
     buddha_home().join("xml-p5")
 }
@@ -128,7 +134,10 @@ pub fn find_exact_file_by_name(root: &Path, filename: &str) -> Option<PathBuf> {
 /// Fast direct path resolution for CBETA using glob patterns.
 /// This avoids expensive directory traversal when the ID format is known.
 pub fn resolve_cbeta_path_direct(id: &str) -> Option<PathBuf> {
-    resolve_cbeta_path_direct_at(&cbeta_root(), id)
+    resolve_cbeta_path_direct_at(&cbeta_root(), id).or_else(|| {
+        cbeta_missing_hint(id)?;
+        resolve_cbeta_path_direct_at(&sat_texts_root(), id)
+    })
 }
 
 /// Accepts the usual ways people write a CBETA number and maps them to the file:
@@ -223,13 +232,14 @@ fn resolve_cbeta_path_direct_at(root: &Path, id: &str) -> Option<PathBuf> {
 
 /// Why a CBETA id may be missing locally, for the not-found message. The bundled
 /// CBETA XML has Taishō vols. 1–55 and 85; vols. 56–84 (nos. 2185–2731, Japanese
-/// works such as Kūkai's) must be read through SAT, or SHINZEN for Shingon works.
+/// works such as Kūkai's) are local only when imported from SAT (`sat_texts_root`);
+/// the rest must be read through SAT, or SHINZEN for Shingon works.
 pub fn cbeta_missing_hint(id: &str) -> Option<String> {
     let re = Regex::new(r"^[Tt](?:\d{1,3}[nN])?0*(\d{1,4})[A-Za-z]?$").ok()?;
     let no: u32 = re.captures(id.trim())?[1].parse().ok()?;
     (2185..=2731).contains(&no).then(|| {
         format!(
-            "T{:04} is in Taishō vols. 56–84 (Japanese works), which local CBETA does not include; \
+            "T{:04} is in Taishō vols. 56–84 (Japanese works), which CBETA does not include, and it is not among the volumes imported from SAT; \
              use sat-search/sat-fetch, or shinzen-work-catalog for Shingon works",
             no
         )

@@ -5,7 +5,7 @@ use super::*;
 use buddha_core::operations::corrected_lines;
 use buddha_core::path_resolver::resolve_page_image;
 use buddha_core::print_corpus::{parse_page_stem, PrintCorpus, PRINT_CORPORA};
-use buddha_core::{print_corpus_grep, GrepResult, ShinzenWorkEntry};
+use buddha_core::ShinzenWorkEntry;
 use serde_json::Value;
 
 const VERBS: [&str; 5] = [
@@ -107,8 +107,8 @@ pub(super) fn call(corpus: &PrintCorpus, verb: &str, id: Value, args: Value) -> 
         "title_search" => title_search(corpus, id, &args),
         "work_catalog" => work_catalog(corpus, id, &args),
         "fetch" => fetch(corpus, id, &args),
-        "pipeline" => search(corpus, id, &args, 10, 3),
-        _ => search(corpus, id, &args, 20, 5),
+        "pipeline" => local_search::search(corpus.source, id, &args, 10, 3),
+        _ => local_search::search(corpus.source, id, &args, 20, 5),
     }
 }
 
@@ -418,104 +418,4 @@ fn fetch(corpus: &PrintCorpus, id: Value, args: &Value) -> Value {
         meta["nextStartChar"] = json!(returned_end);
     }
     respond(id, sliced, meta)
-}
-
-fn search(
-    corpus: &PrintCorpus,
-    id: Value,
-    args: &Value,
-    default_results: usize,
-    default_matches: usize,
-) -> Value {
-    let query = text_arg(args, "query").unwrap_or("").trim();
-    let max_results = count_arg(args, "maxResults").unwrap_or(default_results);
-    let per_file = count_arg(args, "maxMatchesPerFile").unwrap_or(default_matches);
-    let offset = count_arg(args, "offset")
-        .or_else(|| count_arg(args, "offs"))
-        .unwrap_or(0);
-    let found = print_corpus_grep(corpus, &corpus.tei_root(), query, usize::MAX, per_file);
-    let (results, total) = buddha_core::paginate_grep_results(found, offset, max_results);
-
-    let mut summary = format!(
-        "Found {} files with matches for '{query}':\n\n",
-        results.len()
-    );
-    for (i, result) in results.iter().enumerate() {
-        summary.push_str(&format!(
-            "{}. {} ({})\n",
-            i + 1,
-            result.title,
-            result.file_id
-        ));
-        for (j, m) in result.matches.iter().take(2).enumerate() {
-            let at = m
-                .line_number
-                .map(|line| format!("line {line}"))
-                .unwrap_or_else(|| "location unknown".to_string());
-            summary.push_str(&format!(
-                "   Match {} ({at}): ...{}...\n",
-                j + 1,
-                search_snippet(&m.context)
-            ));
-        }
-        summary.push('\n');
-    }
-
-    let catalog = corpus.catalog();
-    let work_of = |r: &GrepResult| {
-        r.biblio
-            .as_ref()
-            .and_then(|b| b.work_id.as_deref())
-            .and_then(|w| catalog.work(w))
-    };
-    let fetch_suggestions = results
-        .iter()
-        .take(hint_top(3))
-        .filter_map(|r| {
-            let line = r.matches.iter().find_map(|m| m.line_number)?;
-            Some(json!({
-                "tool":corpus.tool("fetch"),
-                "args":{"id":r.file_id,"lineNumber":line,"contextBefore":2,"contextAfter":5,"highlight":query},
-                "mode":"low-cost",
-                "citation":r.biblio.as_ref().map(|b| &b.citation),
-                "workId":work_of(r).map(|w| &w.id)
-            }))
-        })
-        .collect::<Vec<_>>();
-    let results_meta = results
-        .iter()
-        .map(|r| {
-            let mut value = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
-            value["preferredCitation"] = json!(r.biblio.as_ref().map(|b| &b.citation));
-            if let Some(work) = work_of(r) {
-                value["work"] = json!({
-                    "id":work.id,
-                    "title":work.title,
-                    "author":work.author,
-                    "rangeCitation":work.range.citation,
-                    "confidence":work.confidence
-                });
-            }
-            value
-        })
-        .collect::<Vec<_>>();
-    respond(
-        id,
-        summary,
-        json!({
-            "searchPattern":query,
-            "count":results.len(),
-            "totalFiles":results.len(),
-            "maxMatchesPerFile":per_file,
-            "offset":offset,
-            "totalFilesMatched":total,
-            "results":results_meta,
-            "hint":format!("Use {} (id + lineNumber) for low-cost context. To find a WORK by title/author, use {}.", corpus.tool("fetch"), corpus.tool("work_catalog")),
-            "fetchSuggestions":fetch_suggestions,
-            "pipelineHint":{
-                "tool":corpus.tool("pipeline"),
-                "args":{"query":query,"autoFetch":false,"maxResults":5,"maxMatchesPerFile":1}
-            }
-        }),
-    )
 }

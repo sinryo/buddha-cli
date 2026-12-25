@@ -1,19 +1,18 @@
+pub(crate) mod local_search;
 mod print_corpus;
 
 use anyhow::Result;
 use buddha_core::text_utils::{
     compute_match_score_sanskrit, find_highlight_positions, is_subsequence, jaccard, normalized,
     phrase_regex_literal, token_jaccard, ws_cjk_variant_fuzzy_regex_literal, TEXT_PHRASE_GAP,
-    XML_PHRASE_GAP,
 };
 use buddha_core::{
     build_cbeta_index, build_gretil_index, build_muktabodha_index, build_research_index,
-    build_sarit_index, build_tipitaka_index, cbeta_gaiji_map_fast, cbeta_grep_ordered_page,
-    extract_cbeta_juan, extract_cbeta_juan_plain, extract_cbeta_plain_from_snippet,
-    extract_shinzen_graphic_url, extract_text, extract_text_around_line_asymmetric,
-    extract_text_opts, gretil_grep, list_heads_cbeta, list_heads_generic, muktabodha_grep,
-    research_grep, sarit_grep, search_shinzen_work_catalog, shinzen_work_agent_view,
-    shinzen_work_start_fetch_id, tipitaka_grep, GrepOrder, IndexEntry,
+    build_sarit_index, build_tipitaka_index, cbeta_gaiji_map_fast, extract_cbeta_juan,
+    extract_cbeta_juan_plain, extract_cbeta_plain_from_snippet, extract_shinzen_graphic_url,
+    extract_text, extract_text_around_line_asymmetric, extract_text_opts, list_heads_cbeta,
+    list_heads_generic, search_shinzen_work_catalog, shinzen_work_agent_view,
+    shinzen_work_start_fetch_id, IndexEntry,
 };
 use encoding_rs::Encoding;
 use ewts::EwtsConverter;
@@ -104,16 +103,6 @@ fn cbeta_extract_lb_from_line_near(line: &str, anchor: Option<&str>) -> Option<S
     }
 
     lbs.first().map(|(_, n)| n.clone())
-}
-
-fn cbeta_extract_lb_from_line(line: &str) -> Option<String> {
-    cbeta_extract_lb_from_line_near(line, None)
-}
-
-/// Matcher pattern for CBETA search: literal queries (and `|`-joined literals) become
-/// phrases that tolerate markup, punctuation and line breaks; regex input is kept.
-fn cbeta_match_pattern(q_raw: &str, compiled: &str) -> String {
-    phrase_regex_literal(q_raw, XML_PHRASE_GAP).unwrap_or_else(|| compiled.to_string())
 }
 
 /// Highlight pattern for a literal query over extracted plain text (crosses line breaks).
@@ -501,7 +490,7 @@ fn handle_initialize(id: serde_json::Value, params: &serde_json::Value) -> serde
                 "tools": {}
             },
             "serverInfo": { "name": "buddha-mcp", "title": "Buddha Text Research", "version": VERSION },
-            "instructions": "Use fetch directly for recognized IDs (T/DN/SZ/SZW/SKZ/SKZW/KDZ/KDZW/KDT/KDTW). Use verify to confirm quotations. If the corpus is unknown, omit source in search. For title lookup call resolve. Otherwise call search, then execute only the most relevant returned nextAction with lineNumber+highlight. Read structuredContent.text when present, otherwise content. Prefer format=plain and bounded maxChars; continue from structuredContent.page.nextStartChar. Treat result.isError=true as failure, follow nextActions once, and never retry unchanged validation arguments. When retryable=true, retry at most once after a short delay, then stop and report. Use work_catalog first for a work title or author in shinzen/shoku_shinzen/kobo_zenshu/teihon_kobo_zenshu."
+            "instructions": "Use fetch directly for recognized IDs (T/DN/SZ/SZW/SKZ/SKZW/KDZ/KDZW/KDT/KDTW). Use verify to confirm quotations and trace to find where a sentence comes from. If the corpus is unknown, omit source in search; narrow it with in. For title lookup call resolve. Otherwise call search, then execute only the most relevant returned nextAction with lineNumber+highlight. Read structuredContent.text when present, otherwise content. Prefer format=plain and bounded maxChars; continue from structuredContent.page.nextStartChar. Treat result.isError=true as failure, follow nextActions once, and never retry unchanged validation arguments. When retryable=true, retry at most once after a short delay, then stop and report. Use work_catalog first for a work title or author in shinzen/shoku_shinzen/kobo_zenshu/teihon_kobo_zenshu."
         }
     })
 }
@@ -560,7 +549,7 @@ fn legacy_tools_list() -> Vec<serde_json::Value> {
             "query":{"type":"string","description":"Phrase (plain text or A|B; crosses line breaks, markup, punctuation and CJK variants) or regular expression"},
             "maxResults":{"type":"number","description":"Maximum number of files to return (default: 20)"},
             "maxMatchesPerFile":{"type":"number","description":"Maximum matches per file (default: 5)"},
-            "sort":{"type":"string","enum":["canon","matches"],"description":"canon (default): Taishō first by text number; matches: most hits first"}
+            "sort":{"type":"string"}
         },"required":["query"]})),
         tool("cbeta_title_search", "Title-based search in CBETA corpus. Note: If Taisho number is already known (e.g. T0262), skip search and use cbeta_fetch directly with id!", json!({"type":"object","properties":{"query":{"type":"string","description":"Title to search. If you already know Taisho number, use cbeta_fetch with id instead."},"limit":{"type":"number"}},"required":["query"]})),
         tool("cbeta_pipeline", "CBETA summarize/context pipeline; set autoFetch=false for summary-only (see cbeta_search _meta.pipelineHint)", json!({"type":"object","properties":{
@@ -833,6 +822,11 @@ fn legacy_tools_list() -> Vec<serde_json::Value> {
         }})),
     ];
     tools.extend(print_corpus::tools());
+    for t in &mut tools {
+        if local_search::target(t["name"].as_str().unwrap_or("")).is_some() {
+            local_search::describe(&mut t["inputSchema"]["properties"]);
+        }
+    }
     tools
 }
 
@@ -1110,7 +1104,9 @@ fn load_or_build_research_index() -> &'static Vec<IndexEntry> {
             }
         }
         let entries = build_research_index(&research_root());
-        let _ = save_index(&out, &entries);
+        if !buddha_core::article::research_offline() {
+            let _ = save_index(&out, &entries);
+        }
         entries
     })
 }
@@ -1763,7 +1759,13 @@ fn best_match_muktabodha<'a>(
 
 fn best_match_research<'a>(entries: &'a [IndexEntry], q: &str, limit: usize) -> Vec<ScoredHit<'a>> {
     let hay_cache = research_title_hay_cache(entries);
-    best_match_sanskrit_cached(entries, q, limit, hay_cache)
+    if buddha_core::article::jstage_available() {
+        return best_match_sanskrit_cached(entries, q, limit, hay_cache);
+    }
+    let mut hits = best_match_sanskrit_cached(entries, q, entries.len(), hay_cache);
+    hits.retain(|h| !buddha_core::article::is_jstage_id(&h.entry.id));
+    hits.truncate(limit);
+    hits
 }
 
 fn best_match_sanskrit_cached<'a>(
@@ -2823,9 +2825,11 @@ fn handle_call(id: serde_json::Value, params: &serde_json::Value) -> serde_json:
                 } else {
                     "phrase"
                 });
+                let by_line = is_regex && meta.get("matchMode").is_none();
                 if indic
                     && !loose
                     && !is_regex
+                    && meta.get("matchMode").is_none()
                     && query.is_ascii()
                     && meta
                         .get("totalFilesMatched")
@@ -2839,7 +2843,7 @@ fn handle_call(id: serde_json::Value, params: &serde_json::Value) -> serde_json:
                         json!("No matches. Retry with loose:true to ignore diacritics and case.");
                     meta["nextActions"] = json!([{"tool":name, "args":retry_args}]);
                 }
-                if is_regex {
+                if by_line {
                     if meta.get("warnings").is_none() {
                         meta["warnings"] = json!([]);
                     }
@@ -2848,7 +2852,7 @@ fn handle_call(id: serde_json::Value, params: &serde_json::Value) -> serde_json:
                         warnings.push(json!("Regex matches do not cross lines. Remove regex symbols to search as a phrase."));
                     }
                 }
-                if is_regex {
+                if by_line {
                     let warning = "Regex matches do not cross lines. Remove regex symbols to search as a phrase.";
                     if let Some(text) = result
                         .get_mut("content")
@@ -2920,7 +2924,7 @@ fn handle_call_inner(id: serde_json::Value, params: &serde_json::Value) -> serde
     }
 
     // Cross-corpus operations use the same implementation as CLI, without index writes.
-    if name_raw == "verify"
+    if matches!(name_raw, "verify" | "trace")
         || (name_raw == "fetch" && args_raw.get("ids").is_some())
         || (name_raw == "search"
             && args_raw
@@ -2971,14 +2975,24 @@ fn handle_call_inner(id: serde_json::Value, params: &serde_json::Value) -> serde
                     },
                 )
             }
-            _ => Ok(buddha_core::operations::search_all(
+            "trace" => buddha_core::operations::trace(
                 args_raw["query"].as_str().unwrap_or(""),
-                source == Some("all"),
-                number("maxResults", 20),
-                number("offset", 0),
-                args_raw["loose"].as_bool().unwrap_or(false),
-                number("maxMatchesPerFile", 5),
-            )),
+                source,
+                &local_search::strings(&args_raw, "in"),
+                number("maxResults", 10),
+                args_raw["sort"] == "date",
+            ),
+            _ => buddha_core::operations::search(&buddha_core::operations::SearchRequest {
+                query: args_raw["query"].as_str().unwrap_or("").to_owned(),
+                source: source.map(str::to_owned),
+                max_results: number("maxResults", 20),
+                offset: number("offset", 0),
+                loose: args_raw["loose"].as_bool().unwrap_or(false),
+                max_matches: number("maxMatchesPerFile", 5),
+                sort: args_raw["sort"].as_str().map(str::to_owned),
+                within: args_raw["within"].as_u64().map(|n| n as usize),
+                scope: local_search::strings(&args_raw, "in"),
+            }),
         };
         let mut response = buddha_core::operations::response(id, value);
         response["result"]["structuredContent"]["tool"] = json!(name_raw);
@@ -3537,13 +3551,13 @@ Flow: search({source:"jozen"}) -> fetch with lineno
             // Common scripture names (法華経, 大日経, 十住心論 …) that title indexes miss.
             if !direct_id_mode {
                 for c in buddha_core::common_titles::common_title_matches(q) {
-                    let cand = if c.local {
+                    let cand = if c.is_local() {
                         json!({"source":"cbeta","id":c.id,"title":c.title,"score":1.0,
                             "fetch":{"tool":"cbeta_fetch","args":{"id":c.id}},"resolvedBy":"common-name"})
                     } else {
                         json!({"source":"sat","id":c.id,"title":c.title,"score":1.0,
                             "fetch":{"tool":"sat_search","args":{"query":c.title}},
-                            "note":"Taishō vols. 56–84 are not in local CBETA: read via SAT, or SHINZEN for Shingon works",
+                            "note":"this Taishō vols. 56–84 work has not been imported: read via SAT, or SHINZEN for Shingon works",
                             "resolvedBy":"common-name"})
                     };
                     cands_scored.push((1.15, cand));
@@ -5327,173 +5341,6 @@ Flow: search({source:"jozen"}) -> fetch with lineno
             });
             return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": sliced}], "_meta": meta }});
         }
-        "cbeta_search" => {
-            let q_raw0 = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let q_raw = q_raw0.trim();
-            let looks_like_regex = q_raw.chars().any(|c| ".+*?[](){}|\\".contains(c));
-            let (q, q_display, hl_pat, hl_regex) = if looks_like_regex {
-                (
-                    q_raw.to_string(),
-                    q_raw.to_string(),
-                    q_raw.to_string(),
-                    true,
-                )
-            } else {
-                // fetch compiles a literal highlight itself (plain_highlight_pattern), so the
-                // next action carries the short query instead of the expanded regex.
-                let qv = ws_cjk_variant_fuzzy_regex_literal(q_raw);
-                (qv, q_raw.to_string(), q_raw.to_string(), false)
-            };
-            let max_results = args
-                .get("maxResults")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(20) as usize;
-            let max_matches_per_file = args
-                .get("maxMatchesPerFile")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
-
-            let order = args
-                .get("sort")
-                .and_then(|v| v.as_str())
-                .and_then(|v| v.parse::<GrepOrder>().ok())
-                .unwrap_or(GrepOrder::Canon);
-
-            let offset = args
-                .get("offset")
-                .or_else(|| args.get("offs"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let (results, total_matched) = cbeta_grep_ordered_page(
-                &cbeta_root(),
-                &cbeta_match_pattern(q_raw, &q),
-                offset,
-                max_results,
-                max_matches_per_file,
-                order,
-            );
-
-            let mut summary = format!(
-                "Found {} of {} files with matches for '{}':\n\n",
-                results.len(),
-                total_matched,
-                q_display
-            );
-            for (i, result) in results.iter().enumerate() {
-                summary.push_str(&format!(
-                    "{}. {} ({})\n",
-                    i + 1,
-                    result.title,
-                    result.file_id
-                ));
-                summary.push_str(&format!(
-                    "   {} matches, {}\n",
-                    result.total_matches,
-                    result
-                        .fetch_hints
-                        .total_content_size
-                        .as_deref()
-                        .unwrap_or("unknown size")
-                ));
-
-                for (j, m) in result.matches.iter().enumerate().take(2) {
-                    let location = m
-                        .lb
-                        .clone()
-                        .or_else(|| cbeta_extract_lb_from_line_near(&m.context, Some(&m.highlight)))
-                        .map(|lb| format!("lb {}", lb))
-                        .or_else(|| m.line_number.map(|line| format!("line {}", line)))
-                        .unwrap_or_else(|| "location unknown".to_string());
-                    summary.push_str(&format!(
-                        "   Match {} ({}): ...{}...\n",
-                        j + 1,
-                        location,
-                        search_snippet(&m.context)
-                            .chars()
-                            .take(100)
-                            .collect::<String>()
-                    ));
-                }
-                if result.matches.len() > 2 {
-                    summary.push_str(&format!(
-                        "   ... and {} more matches\n",
-                        result.matches.len() - 2
-                    ));
-                }
-
-                if !result.fetch_hints.recommended_parts.is_empty() {
-                    summary.push_str(&format!(
-                        "   Recommended parts: {}\n",
-                        result.fetch_hints.recommended_parts.join(", ")
-                    ));
-                }
-                summary.push('\n');
-            }
-
-            // Lightweight next-call hints for AI clients (low token cost)
-            let hint_top = hint_top(3);
-            let mut fetch_suggestions: Vec<serde_json::Value> = Vec::new();
-            for r in results.iter().take(hint_top) {
-                if let Some(m) = r.matches.first() {
-                    let anchor = if m.highlight.trim().is_empty() {
-                        None
-                    } else {
-                        Some(m.highlight.as_str())
-                    };
-                    if let Some(lb) =
-                        m.lb.clone()
-                            .or_else(|| cbeta_extract_lb_from_line_near(&m.context, anchor))
-                    {
-                        fetch_suggestions.push(json!({
-                            "tool": "cbeta_fetch",
-                            "args": {"id": r.file_id, "lb": lb, "contextBefore": 2, "contextAfter": 5, "highlight": hl_pat, "highlightRegex": hl_regex, "format": "plain"},
-                            "mode": "low-cost"
-                        }));
-                    } else if let Some(ln) = m.line_number {
-                        fetch_suggestions.push(json!({
-                            "tool": "cbeta_fetch",
-                            "args": {"id": r.file_id, "lineNumber": ln, "contextBefore": 2, "contextAfter": 5, "highlight": hl_pat, "highlightRegex": hl_regex, "format": "plain"},
-                            "mode": "low-cost"
-                        }));
-                    }
-                }
-            }
-
-            // Enrich structured results with CBETA lb (more stable than XML line numbers).
-            // Keep the original `results` structs for summary rendering; only mutate JSON for `_meta`.
-            let mut results_meta = serde_json::to_value(&results).unwrap_or(json!([]));
-            if let Some(arr) = results_meta.as_array_mut() {
-                for r in arr.iter_mut() {
-                    if let Some(ms) = r.get_mut("matches").and_then(|v| v.as_array_mut()) {
-                        for m in ms.iter_mut() {
-                            if m.get("lb").is_some() {
-                                continue;
-                            }
-                            let ctx = m.get("context").and_then(|v| v.as_str()).unwrap_or("");
-                            if let Some(lb) = cbeta_extract_lb_from_line(ctx) {
-                                m["lb"] = json!(lb);
-                            }
-                        }
-                    }
-                }
-            }
-            let mut meta = json!({
-                "queryRaw": q_display,
-                "searchPattern": q,
-                "totalFiles": results.len(),
-                "maxMatchesPerFile": max_matches_per_file, "offset": offset, "totalFilesMatched": total_matched, "results": results_meta,
-                "hint": "Use cbeta_fetch (id + lineNumber) for low-cost context; cbeta_pipeline with autoFetch=false to summarize",
-                "fetchSuggestions": fetch_suggestions,
-                "truncatedByMaxResults": offset.saturating_add(results.len()) < total_matched
-            });
-            // Optional pipeline hint (kept minimal)
-            meta["pipelineHint"] = json!({
-                "tool": "cbeta_pipeline",
-                "args": {"query": q_display, "autoFetch": false, "maxResults": 5, "maxMatchesPerFile": 1, "includeHighlightSnippet": false, "includeMatchLine": true }
-            });
-
-            return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": summary}], "_meta": meta }});
-        }
         "cbeta_pipeline" => {
             let q_raw0 = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let q_raw = q_raw0.trim();
@@ -5503,10 +5350,6 @@ Flow: search({source:"jozen"}) -> fetch with lineno
             } else {
                 ws_cjk_variant_fuzzy_regex_literal(q_raw)
             };
-            let max_results = args
-                .get("maxResults")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(10) as usize;
             let max_matches_per_file = args
                 .get("maxMatchesPerFile")
                 .and_then(|v| v.as_u64())
@@ -5605,14 +5448,10 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 .or_else(|| args.get("offs"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
-            let (results, total_matched) = cbeta_grep_ordered_page(
-                &cbeta_root(),
-                &cbeta_match_pattern(q_raw, &q),
-                offset,
-                max_results,
-                max_matches_per_file,
-                GrepOrder::Canon,
-            );
+            let (results, total_matched) = match local_search::hits("cbeta", &args) {
+                Ok(found) => found,
+                Err(message) => return local_search::invalid(id, message),
+            };
 
             // Build summary and suggestions
             let mut summary = format!(
@@ -6082,98 +5921,6 @@ Flow: search({source:"jozen"}) -> fetch with lineno
             }
             return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": sliced}], "_meta": meta }});
         }
-        "gretil_search" => {
-            let q_raw = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let q = buddha_core::text_utils::indic_query_pattern(
-                q_raw,
-                args.get("loose").and_then(|v| v.as_bool()).unwrap_or(false),
-            );
-            let max_results = args
-                .get("maxResults")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(20) as usize;
-            let max_matches_per_file = args
-                .get("maxMatchesPerFile")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
-            let results = gretil_grep(&gretil_root(), &q, usize::MAX, max_matches_per_file);
-            let offset = args
-                .get("offset")
-                .or_else(|| args.get("offs"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let (results, total_matched) =
-                buddha_core::paginate_grep_results(results, offset, max_results);
-            let mut summary = format!(
-                "Found {} files with matches for '{}':\n\n",
-                results.len(),
-                q_raw
-            );
-            for (i, result) in results.iter().enumerate() {
-                summary.push_str(&format!(
-                    "{}. {} ({})\n",
-                    i + 1,
-                    result.title,
-                    result.file_id
-                ));
-                summary.push_str(&format!(
-                    "   {} matches, {}\n",
-                    result.total_matches,
-                    result
-                        .fetch_hints
-                        .total_content_size
-                        .as_deref()
-                        .unwrap_or("unknown size")
-                ));
-                for (j, m) in result.matches.iter().enumerate().take(2) {
-                    summary.push_str(&format!(
-                        "   Match {} ({}): ...{}...\n",
-                        j + 1,
-                        m.line_number
-                            .map(|line| format!("line {}", line))
-                            .unwrap_or_else(|| "location unknown".to_string()),
-                        search_snippet(&m.context)
-                            .chars()
-                            .take(100)
-                            .collect::<String>()
-                    ));
-                }
-                if result.matches.len() > 2 {
-                    summary.push_str(&format!(
-                        "   ... and {} more matches\n",
-                        result.matches.len() - 2
-                    ));
-                }
-                summary.push('\n');
-            }
-            // Lightweight next-call hints (low token) for GRETIL
-            let hint_top = hint_top(3);
-            let hl_regex = buddha_core::text_utils::indic_query_is_regex(q_raw) || (q != q_raw);
-            let mut fetch_suggestions: Vec<serde_json::Value> = Vec::new();
-            for r in results.iter().take(hint_top) {
-                if let Some(m) = r.matches.first() {
-                    if let Some(ln) = m.line_number {
-                        fetch_suggestions.push(json!({
-                        "tool": "gretil_fetch",
-                        "args": {"id": r.file_id, "lineNumber": ln, "contextBefore": 2, "contextAfter": 5, "highlight": q, "highlightRegex": hl_regex},
-                        "mode": "low-cost"
-                    }));
-                    }
-                }
-            }
-            let mut meta = json!({
-                "searchPattern": q,
-                "totalFiles": results.len(),
-                "maxMatchesPerFile": max_matches_per_file, "offset": offset, "totalFilesMatched": total_matched, "results": results,
-                "hint": "Use gretil_fetch (id + lineNumber) for low-cost context; gretil_pipeline with autoFetch=false to summarize",
-                "fetchSuggestions": fetch_suggestions
-            });
-            meta["pipelineHint"] = json!({
-                "tool": "gretil_pipeline",
-                "args": {"query": q, "autoFetch": false, "maxResults": 5, "maxMatchesPerFile": 1, "includeMatchLine": true }
-            });
-            return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": summary}], "_meta": meta }});
-        }
         "gretil_pipeline" => {
             let q_raw = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let q = buddha_core::text_utils::indic_query_pattern(
@@ -6188,10 +5935,6 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 .get("contextAfter")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5) as usize;
-            let max_results = args
-                .get("maxResults")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(10) as usize;
             let max_matches_per_file = args
                 .get("maxMatchesPerFile")
                 .and_then(|v| v.as_u64())
@@ -6200,14 +5943,15 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 .get("includeMatchLine")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let results = gretil_grep(&gretil_root(), &q, usize::MAX, max_matches_per_file);
             let offset = args
                 .get("offset")
                 .or_else(|| args.get("offs"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
-            let (results, total_matched) =
-                buddha_core::paginate_grep_results(results, offset, max_results);
+            let (results, total_matched) = match local_search::hits("gretil", &args) {
+                Ok(found) => found,
+                Err(message) => return local_search::invalid(id, message),
+            };
             let mut content_items: Vec<serde_json::Value> = Vec::new();
             let mut meta = json!({ "searchPattern": q, "totalFiles": results.len(), "maxMatchesPerFile": max_matches_per_file, "offset": offset, "totalFilesMatched": total_matched, "results": results });
             let summary = format!("Found {} files with matches for '{}'", results.len(), q_raw);
@@ -6446,6 +6190,10 @@ Flow: search({source:"jozen"}) -> fetch with lineno
             let (corpus, verb) = print_corpus::target(name).expect("guarded above");
             return print_corpus::call(corpus, verb, id, args);
         }
+        name if local_search::target(name).is_some() => {
+            let source = local_search::target(name).expect("guarded above");
+            return local_search::search(source, id, &args, 20, 5);
+        }
         "sarit_fetch" => {
             let mut matched_id: Option<String> = None;
             let mut matched_title: Option<String> = None;
@@ -6636,105 +6384,6 @@ Flow: search({source:"jozen"}) -> fetch with lineno
             }
             return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": sliced}], "_meta": meta }});
         }
-        "sarit_search" => {
-            let q_raw = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let q = buddha_core::text_utils::indic_query_pattern(
-                q_raw,
-                args.get("loose").and_then(|v| v.as_bool()).unwrap_or(false),
-            );
-            let max_results = args
-                .get("maxResults")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(20) as usize;
-            let max_matches_per_file = args
-                .get("maxMatchesPerFile")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
-
-            let results = sarit_grep(&sarit_root(), &q, usize::MAX, max_matches_per_file);
-            let offset = args
-                .get("offset")
-                .or_else(|| args.get("offs"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let (results, total_matched) =
-                buddha_core::paginate_grep_results(results, offset, max_results);
-
-            let mut summary = format!(
-                "Found {} files with matches for '{}':\n\n",
-                results.len(),
-                q_raw
-            );
-            for (i, result) in results.iter().enumerate() {
-                summary.push_str(&format!(
-                    "{}. {} ({})\n",
-                    i + 1,
-                    result.title,
-                    result.file_id
-                ));
-                summary.push_str(&format!(
-                    "   {} matches, {}\n",
-                    result.total_matches,
-                    result
-                        .fetch_hints
-                        .total_content_size
-                        .as_deref()
-                        .unwrap_or("unknown size")
-                ));
-                for (j, m) in result.matches.iter().enumerate().take(2) {
-                    summary.push_str(&format!(
-                        "   Match {} ({}): ...{}...\n",
-                        j + 1,
-                        m.line_number
-                            .map(|line| format!("line {}", line))
-                            .unwrap_or_else(|| "location unknown".to_string()),
-                        search_snippet(&m.context)
-                            .chars()
-                            .take(100)
-                            .collect::<String>()
-                    ));
-                }
-                if result.matches.len() > 2 {
-                    summary.push_str(&format!(
-                        "   ... and {} more matches\n",
-                        result.matches.len() - 2
-                    ));
-                }
-                summary.push('\n');
-            }
-
-            // lightweight next-call hints
-            let hint_top = std::env::var("BUDDHA_MCP_SUGGEST_TOP")
-                .or_else(|_| std::env::var("DAIZO_MCP_SUGGEST_TOP"))
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1);
-            let hl_regex = buddha_core::text_utils::indic_query_is_regex(q_raw) || (q != q_raw);
-            let mut fetch_suggestions: Vec<serde_json::Value> = Vec::new();
-            for r in results.iter().take(hint_top) {
-                if let Some(m) = r.matches.first() {
-                    if let Some(ln) = m.line_number {
-                        fetch_suggestions.push(json!({
-                            "tool": "sarit_fetch",
-                            "args": {"id": r.file_id, "lineNumber": ln, "contextBefore": 2, "contextAfter": 5, "highlight": q, "highlightRegex": hl_regex},
-                            "mode": "low-cost"
-                        }));
-                    }
-                }
-            }
-            let mut meta = json!({
-                "searchPattern": q,
-                "totalFiles": results.len(),
-                "maxMatchesPerFile": max_matches_per_file, "offset": offset, "totalFilesMatched": total_matched, "results": results,
-                "hint": "Use sarit_fetch (id + lineNumber) for low-cost context; sarit_pipeline with autoFetch=false to summarize",
-                "fetchSuggestions": fetch_suggestions
-            });
-            meta["pipelineHint"] = json!({
-                "tool": "sarit_pipeline",
-                "args": {"query": q, "autoFetch": false, "maxResults": 5, "maxMatchesPerFile": 1, "includeMatchLine": true }
-            });
-            return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": summary}], "_meta": meta }});
-        }
         "sarit_pipeline" => {
             let q_raw = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let q = buddha_core::text_utils::indic_query_pattern(
@@ -6749,10 +6398,6 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 .get("contextAfter")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5) as usize;
-            let max_results = args
-                .get("maxResults")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(10) as usize;
             let max_matches_per_file = args
                 .get("maxMatchesPerFile")
                 .and_then(|v| v.as_u64())
@@ -6762,14 +6407,15 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
 
-            let results = sarit_grep(&sarit_root(), &q, usize::MAX, max_matches_per_file);
             let offset = args
                 .get("offset")
                 .or_else(|| args.get("offs"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
-            let (results, total_matched) =
-                buddha_core::paginate_grep_results(results, offset, max_results);
+            let (results, total_matched) = match local_search::hits("sarit", &args) {
+                Ok(found) => found,
+                Err(message) => return local_search::invalid(id, message),
+            };
             let mut content_items: Vec<serde_json::Value> = Vec::new();
             let mut meta = json!({ "searchPattern": q, "totalFiles": results.len(), "maxMatchesPerFile": max_matches_per_file, "offset": offset, "totalFilesMatched": total_matched, "results": results });
             let summary = format!("Found {} files with matches for '{}'", results.len(), q_raw);
@@ -6983,6 +6629,9 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+            if buddha_core::article::jstage_missing(col, &[]) {
+                return local_search::papers_missing(id);
+            }
             let idx = load_or_build_research_index();
             let filtered: Vec<IndexEntry>;
             let slice: &[IndexEntry] = if let Some(col_name) = col {
@@ -7197,96 +6846,6 @@ Flow: search({source:"jozen"}) -> fetch with lineno
             }
             return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": sliced}], "_meta": meta }});
         }
-        "research_search" => {
-            let q_raw = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let q = buddha_core::text_utils::indic_query_pattern(
-                q_raw,
-                args.get("loose").and_then(|v| v.as_bool()).unwrap_or(false),
-            );
-            let col = args.get("collection").and_then(|v| v.as_str());
-            let max_results = args
-                .get("maxResults")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(20) as usize;
-            let max_matches_per_file = args
-                .get("maxMatchesPerFile")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
-
-            let results =
-                research_grep(&research_root(), &q, col, usize::MAX, max_matches_per_file);
-            let offset = args
-                .get("offset")
-                .or_else(|| args.get("offs"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let (results, total_matched) =
-                buddha_core::paginate_grep_results(results, offset, max_results);
-
-            let mut summary = format!(
-                "Found {} files with matches for '{}':\n\n",
-                results.len(),
-                q_raw
-            );
-            for (i, result) in results.iter().enumerate() {
-                summary.push_str(&format!(
-                    "{}. {} ({})\n",
-                    i + 1,
-                    result.title,
-                    result.file_id
-                ));
-                summary.push_str(&format!(
-                    "   {} matches, {}\n",
-                    result.total_matches,
-                    result
-                        .fetch_hints
-                        .total_content_size
-                        .as_deref()
-                        .unwrap_or("unknown size")
-                ));
-                for (j, m) in result.matches.iter().enumerate().take(2) {
-                    summary.push_str(&format!(
-                        "   Match {} ({}): ...{}...\n",
-                        j + 1,
-                        m.line_number
-                            .map(|line| format!("line {}", line))
-                            .unwrap_or_else(|| "location unknown".to_string()),
-                        search_snippet(&m.context)
-                            .chars()
-                            .take(100)
-                            .collect::<String>()
-                    ));
-                }
-                if result.matches.len() > 2 {
-                    summary.push_str(&format!(
-                        "   ... and {} more matches\n",
-                        result.matches.len() - 2
-                    ));
-                }
-                summary.push('\n');
-            }
-            let hl_regex = buddha_core::text_utils::indic_query_is_regex(q_raw) || (q != q_raw);
-            let mut fetch_suggestions: Vec<serde_json::Value> = Vec::new();
-            if let Some(r) = results.first() {
-                if let Some(m) = r.matches.first() {
-                    if let Some(ln) = m.line_number {
-                        fetch_suggestions.push(json!({
-                            "tool": "research_fetch",
-                            "args": {"id": r.file_id, "lineNumber": ln, "contextBefore": 2, "contextAfter": 5, "highlight": q, "highlightRegex": hl_regex},
-                            "mode": "low-cost"
-                        }));
-                    }
-                }
-            }
-            let meta = json!({
-                "searchPattern": q,
-                "totalFiles": results.len(),
-                "maxMatchesPerFile": max_matches_per_file, "offset": offset, "totalFilesMatched": total_matched, "results": results,
-                "hint": "Use research_fetch (id + lineNumber) for low-cost context",
-                "fetchSuggestions": fetch_suggestions
-            });
-            return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": summary}], "_meta": meta }});
-        }
         "muktabodha_title_search" => {
             let q = args
                 .get("query")
@@ -7498,98 +7057,6 @@ Flow: search({source:"jozen"}) -> fetch with lineno
             }
             return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": sliced}], "_meta": meta }});
         }
-        "muktabodha_search" => {
-            let q_raw = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let q = buddha_core::text_utils::indic_query_pattern(
-                q_raw,
-                args.get("loose").and_then(|v| v.as_bool()).unwrap_or(false),
-            );
-            let max_results = args
-                .get("maxResults")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(20) as usize;
-            let max_matches_per_file = args
-                .get("maxMatchesPerFile")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
-
-            let results = muktabodha_grep(&muktabodha_root(), &q, usize::MAX, max_matches_per_file);
-            let offset = args
-                .get("offset")
-                .or_else(|| args.get("offs"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let (results, total_matched) =
-                buddha_core::paginate_grep_results(results, offset, max_results);
-
-            let mut summary = format!(
-                "Found {} files with matches for '{}':\n\n",
-                results.len(),
-                q_raw
-            );
-            for (i, result) in results.iter().enumerate() {
-                summary.push_str(&format!(
-                    "{}. {} ({})\n",
-                    i + 1,
-                    result.title,
-                    result.file_id
-                ));
-                summary.push_str(&format!(
-                    "   {} matches, {}\n",
-                    result.total_matches,
-                    result
-                        .fetch_hints
-                        .total_content_size
-                        .as_deref()
-                        .unwrap_or("unknown size")
-                ));
-                for (j, m) in result.matches.iter().enumerate().take(2) {
-                    summary.push_str(&format!(
-                        "   Match {} ({}): ...{}...\n",
-                        j + 1,
-                        m.line_number
-                            .map(|line| format!("line {}", line))
-                            .unwrap_or_else(|| "location unknown".to_string()),
-                        search_snippet(&m.context)
-                            .chars()
-                            .take(100)
-                            .collect::<String>()
-                    ));
-                }
-                if result.matches.len() > 2 {
-                    summary.push_str(&format!(
-                        "   ... and {} more matches\n",
-                        result.matches.len() - 2
-                    ));
-                }
-                summary.push('\n');
-            }
-            let hl_regex = buddha_core::text_utils::indic_query_is_regex(q_raw) || (q != q_raw);
-            let mut fetch_suggestions: Vec<serde_json::Value> = Vec::new();
-            if let Some(r) = results.first() {
-                if let Some(m) = r.matches.first() {
-                    if let Some(ln) = m.line_number {
-                        fetch_suggestions.push(json!({
-                            "tool": "muktabodha_fetch",
-                            "args": {"id": r.file_id, "lineNumber": ln, "contextBefore": 2, "contextAfter": 5, "highlight": q, "highlightRegex": hl_regex},
-                            "mode": "low-cost"
-                        }));
-                    }
-                }
-            }
-            let mut meta = json!({
-                "searchPattern": q,
-                "totalFiles": results.len(),
-                "maxMatchesPerFile": max_matches_per_file, "offset": offset, "totalFilesMatched": total_matched, "results": results,
-                "hint": "Use muktabodha_fetch (id + lineNumber) for low-cost context; muktabodha_pipeline with autoFetch=false to summarize",
-                "fetchSuggestions": fetch_suggestions
-            });
-            meta["pipelineHint"] = json!({
-                "tool": "muktabodha_pipeline",
-                "args": {"query": q, "autoFetch": false, "maxResults": 5, "maxMatchesPerFile": 1, "includeMatchLine": true }
-            });
-            return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": summary}], "_meta": meta }});
-        }
         "muktabodha_pipeline" => {
             let q_raw = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let q = buddha_core::text_utils::indic_query_pattern(
@@ -7604,10 +7071,6 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 .get("contextAfter")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5) as usize;
-            let max_results = args
-                .get("maxResults")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(10) as usize;
             let max_matches_per_file = args
                 .get("maxMatchesPerFile")
                 .and_then(|v| v.as_u64())
@@ -7617,14 +7080,15 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
 
-            let results = muktabodha_grep(&muktabodha_root(), &q, usize::MAX, max_matches_per_file);
             let offset = args
                 .get("offset")
                 .or_else(|| args.get("offs"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
-            let (results, total_matched) =
-                buddha_core::paginate_grep_results(results, offset, max_results);
+            let (results, total_matched) = match local_search::hits("muktabodha", &args) {
+                Ok(found) => found,
+                Err(message) => return local_search::invalid(id, message),
+            };
             let mut content_items: Vec<serde_json::Value> = Vec::new();
             let mut meta = json!({ "searchPattern": q, "totalFiles": results.len(), "maxMatchesPerFile": max_matches_per_file, "offset": offset, "totalFilesMatched": total_matched, "results": results });
             let summary = format!("Found {} files with matches for '{}'", results.len(), q);
@@ -7721,105 +7185,6 @@ Flow: search({source:"jozen"}) -> fetch with lineno
                 content_items = vec![json!({"type":"text","text": joined})];
             }
             return json!({"jsonrpc":"2.0","id": id, "result": { "content": content_items, "_meta": meta }});
-        }
-        "tipitaka_search" => {
-            let q_raw = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let q = buddha_core::text_utils::indic_query_pattern(
-                q_raw,
-                args.get("loose").and_then(|v| v.as_bool()).unwrap_or(false),
-            );
-            let max_results = args
-                .get("maxResults")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(20) as usize;
-            let max_matches_per_file = args
-                .get("maxMatchesPerFile")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
-
-            let results = tipitaka_grep(&tipitaka_root(), &q, usize::MAX, max_matches_per_file);
-            let offset = args
-                .get("offset")
-                .or_else(|| args.get("offs"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let (results, total_matched) =
-                buddha_core::paginate_grep_results(results, offset, max_results);
-
-            let mut summary = format!(
-                "Found {} files with matches for '{}':\n\n",
-                results.len(),
-                q_raw
-            );
-            for (i, result) in results.iter().enumerate() {
-                summary.push_str(&format!(
-                    "{}. {} ({})\n",
-                    i + 1,
-                    result.title,
-                    result.file_id
-                ));
-                summary.push_str(&format!(
-                    "   {} matches, {}\n",
-                    result.total_matches,
-                    result
-                        .fetch_hints
-                        .total_content_size
-                        .as_deref()
-                        .unwrap_or("unknown size")
-                ));
-
-                for (j, m) in result.matches.iter().enumerate().take(2) {
-                    summary.push_str(&format!(
-                        "   Match {} ({}): ...{}...\n",
-                        j + 1,
-                        m.line_number
-                            .map(|line| format!("line {}", line))
-                            .unwrap_or_else(|| "location unknown".to_string()),
-                        search_snippet(&m.context)
-                            .chars()
-                            .take(100)
-                            .collect::<String>()
-                    ));
-                }
-                if result.matches.len() > 2 {
-                    summary.push_str(&format!(
-                        "   ... and {} more matches\n",
-                        result.matches.len() - 2
-                    ));
-                }
-
-                if !result.fetch_hints.structure_info.is_empty() {
-                    summary.push_str(&format!(
-                        "   Structure: {}\n",
-                        result.fetch_hints.structure_info.join(", ")
-                    ));
-                }
-                summary.push('\n');
-            }
-            // Lightweight next-call hints for Tipitaka (no pipeline tool)
-            let hint_top = hint_top(3);
-            let hl_regex = buddha_core::text_utils::indic_query_is_regex(q_raw) || (q != q_raw);
-            let mut fetch_suggestions: Vec<serde_json::Value> = Vec::new();
-            for r in results.iter().take(hint_top) {
-                if let Some(m) = r.matches.first() {
-                    if let Some(ln) = m.line_number {
-                        fetch_suggestions.push(json!({
-                        "tool": "tipitaka_fetch",
-                        "args": {"id": r.file_id, "lineNumber": ln, "contextBefore": 2, "contextAfter": 5, "highlight": q, "highlightRegex": hl_regex},
-                        "mode": "low-cost"
-                    }));
-                    }
-                }
-            }
-            let meta = json!({
-                "searchPattern": q,
-                "totalFiles": results.len(),
-                "maxMatchesPerFile": max_matches_per_file, "offset": offset, "totalFilesMatched": total_matched, "results": results,
-                "hint": "Use tipitaka_fetch (id + lineNumber) for low-cost context",
-                "fetchSuggestions": fetch_suggestions
-            });
-
-            return json!({"jsonrpc":"2.0","id": id, "result": { "content": [{"type":"text","text": summary}], "_meta": meta }});
         }
         _ => {
             return json!({
@@ -9706,6 +9071,7 @@ mod tests {
 pub fn run_stdio_server() -> Result<()> {
     // Initialize optional repo policy from env (rate limits / future robots compliance)
     buddha_core::repo::init_policy_from_env();
+    buddha_core::concord::stay_resident();
     let stdin = std::io::stdin();
     let mut stdin = BufReader::new(stdin.lock());
     let mut stdout = std::io::stdout();

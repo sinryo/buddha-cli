@@ -208,9 +208,13 @@ enum Commands {
         after_help = "Online corpora: sat-search / sati-search / jozen-search / tibetan-search."
     )]
     Search {
+        /// Phrase, `A B` (words near each other), `A|B` (either), `-C` (only texts without C), or a regex
         #[arg(long)]
         query: String,
-        #[arg(long, value_parser=["all","local","cbeta","tipitaka","gretil","sarit","muktabodha","shinzen","shoku_shinzen","kobo_zenshu","teihon_kobo_zenshu","research","sat","sati","jozen"])]
+        /// Corpora to search, comma-separated. Default (local): chosen by script.
+        /// [possible values: all, local, cbeta, tipitaka, gretil, sarit, muktabodha, shinzen,
+        /// shoku_shinzen, kobo_zenshu, teihon_kobo_zenshu, research]
+        #[arg(long)]
         source: Option<String>,
         #[arg(long, default_value_t = 20)]
         max_results: usize,
@@ -220,6 +224,31 @@ enum Commands {
         max_matches_per_file: usize,
         #[arg(long)]
         loose: bool,
+        #[command(flatten)]
+        refine: RefineArgs,
+    },
+    /// Find where a passage comes from: sources, quotations and close parallels in the local corpora.
+    ///
+    /// Give a sentence or a whole paragraph. Differences of wording, characters and punctuation are
+    /// tolerated, and a text that contains only part of it is reported with the part it covers.
+    #[command(
+        after_help = "EXAMPLES:\n  buddha trace \"若人求佛慧 通達菩提心 父母所生身 即證大覺位\"\n  buddha trace \"色不異空空不異色\" --sort date --in T"
+    )]
+    Trace {
+        /// The passage to look for
+        #[arg(long = "query", value_name = "TEXT")]
+        passage: String,
+        /// Local corpora to search, comma-separated; `all` for every one (default: by script)
+        #[arg(long)]
+        source: Option<String>,
+        /// Search only these works, divisions, dynasties or authors (- excludes)
+        #[arg(long = "in", value_name = "SCOPE", allow_hyphen_values = true)]
+        scope: Vec<String>,
+        #[arg(long, default_value_t = 10, aliases = ["limit", "rows"])]
+        max_results: usize,
+        /// closest wording first, or date (oldest dynasty first)
+        #[arg(long, default_value = "similarity", value_parser = ["similarity", "date"])]
+        sort: String,
     },
     /// Run multiple local searches concurrently in a single process over shared memory-mapped indexes.
     #[command(
@@ -516,7 +545,7 @@ EXAMPLES:
         after_help = "EXAMPLES:\n  buddha gretil-search --query \"dharma\" --max-results 10 --json"
     )]
     GretilSearch {
-        /// Query string (regular expression)
+        /// Phrase (punctuation, case and line breaks ignored), or a regular expression
         #[arg(long)]
         query: String,
         /// Ignore Latin diacritics and case (literal queries only).
@@ -531,6 +560,8 @@ EXAMPLES:
         /// Maximum matches per file
         #[arg(long, default_value_t = 5)]
         max_matches_per_file: usize,
+        #[command(flatten)]
+        refine: RefineArgs,
         /// Output JSON
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         json: bool,
@@ -620,7 +651,7 @@ EXAMPLES:
     /// Related: muktabodha-title-search, muktabodha-fetch
     #[command(after_help = "EXAMPLES:\n  buddha muktabodha-search --query \"mantra\" --json")]
     MuktabodhaSearch {
-        /// Query string (regular expression)
+        /// Phrase (punctuation, case and line breaks ignored), or a regular expression
         #[arg(long)]
         query: String,
         /// Ignore Latin diacritics and case (literal queries only).
@@ -635,6 +666,8 @@ EXAMPLES:
         /// Maximum matches per file
         #[arg(long, default_value_t = 5)]
         max_matches_per_file: usize,
+        #[command(flatten)]
+        refine: RefineArgs,
         /// Output JSON
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         json: bool,
@@ -731,7 +764,7 @@ EXAMPLES:
         after_help = "EXAMPLES:\n  buddha research-search --query \"Prajñākaragupta\" --collection oeaw --json"
     )]
     ResearchSearch {
-        /// Query string (regular expression or phrase)
+        /// Phrase (punctuation, case and line breaks ignored), or a regular expression
         #[arg(long)]
         query: String,
         /// Optional collection filter (e.g. oeaw, wstb, bdk, 84000)
@@ -749,6 +782,8 @@ EXAMPLES:
         /// Maximum matches per file
         #[arg(long, default_value_t = 5)]
         max_matches_per_file: usize,
+        #[command(flatten)]
+        refine: RefineArgs,
         /// Output JSON
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         json: bool,
@@ -836,7 +871,7 @@ EXAMPLES:
     /// Related: sarit-title-search, sarit-fetch
     #[command(after_help = "EXAMPLES:\n  buddha sarit-search --query \"dharma\" --json")]
     SaritSearch {
-        /// Query string (regular expression)
+        /// Phrase (punctuation, case and line breaks ignored), or a regular expression
         #[arg(long)]
         query: String,
         /// Ignore Latin diacritics and case (literal queries only).
@@ -851,6 +886,8 @@ EXAMPLES:
         /// Maximum matches per file
         #[arg(long, default_value_t = 5)]
         max_matches_per_file: usize,
+        #[command(flatten)]
+        refine: RefineArgs,
         /// Output JSON
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         json: bool,
@@ -1711,9 +1748,9 @@ EXAMPLES:
     /// Related: cbeta-title-search, cbeta-fetch, cbeta-pipeline
     #[command(after_help = "EXAMPLES:\n  buddha cbeta-search --query \"般若波羅蜜\" --json")]
     CbetaSearch {
-        /// Query. Plain text (or `A|B` alternatives) is matched as a phrase that ignores
-        /// punctuation, line breaks, markup, inline notes and CJK variants (応=應, 説=說);
-        /// any other regex syntax is used as a raw regex over each XML line.
+        /// Query. A phrase ignores punctuation, line breaks, markup, inline notes and CJK variants
+        /// (応=應, 説=說). `A B` finds the words near each other, `A|B` either, `-C` excludes;
+        /// other regex syntax is a regex over the running text.
         #[arg(long)]
         query: String,
         /// Maximum number of files to return
@@ -1725,9 +1762,8 @@ EXAMPLES:
         /// Maximum matches per file
         #[arg(long, default_value_t = 5)]
         max_matches_per_file: usize,
-        /// File order/selection: canon (Taishō first, by text number), matches (most hits first), or smart (System One composite score)
-        #[arg(long, default_value = "canon", value_parser = ["canon", "matches", "smart"])]
-        sort: String,
+        #[command(flatten)]
+        refine: RefineArgs,
         /// Output JSON
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         json: bool,
@@ -1737,7 +1773,7 @@ EXAMPLES:
     /// Related: tipitaka-title-search, tipitaka-fetch
     #[command(after_help = "EXAMPLES:\n  buddha tipitaka-search --query \"nibbana\" --json")]
     TipitakaSearch {
-        /// Query string (regular expression)
+        /// Phrase (punctuation, case and line breaks ignored), or a regular expression
         #[arg(long)]
         query: String,
         /// Ignore Latin diacritics and case (literal queries only).
@@ -1752,6 +1788,8 @@ EXAMPLES:
         /// Maximum matches per file
         #[arg(long, default_value_t = 5)]
         max_matches_per_file: usize,
+        #[command(flatten)]
+        refine: RefineArgs,
         /// Output JSON
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = false)]
         json: bool,
@@ -1931,8 +1969,23 @@ fn main() {
         }
         return;
     }
+    quiet_on_closed_pipe();
     let code = run_cli();
     std::process::exit(code);
+}
+
+/// `buddha … | head` のように読み手が先に閉じたら、誤りを出さずに終わる。
+fn quiet_on_closed_pipe() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload().downcast_ref::<String>();
+        if message.is_some_and(|m| {
+            m.starts_with("failed printing to stdout") && m.contains("Broken pipe")
+        }) {
+            std::process::exit(0);
+        }
+        report(info);
+    }));
 }
 
 impl Commands {
@@ -1972,6 +2025,107 @@ impl Commands {
             Commands::TeihonKoboZenshuCorrections(a) => (&TEIHON_KOBO_ZENSHU, P::Corrections(a)),
             _ => return None,
         })
+    }
+}
+
+impl Commands {
+    /// 手元の叢書を一つ引く命令なら、その検索を組み立てる。
+    fn local_search(&self, global_json: bool) -> Option<LocalSearch> {
+        if let Commands::CbetaSearch {
+            query,
+            max_results,
+            offset,
+            max_matches_per_file,
+            refine,
+            json,
+        } = self
+        {
+            return Some(LocalSearch {
+                source: "cbeta".into(),
+                query: query.clone(),
+                loose: false,
+                max_results: *max_results,
+                offset: *offset,
+                max_matches_per_file: *max_matches_per_file,
+                collection: None,
+                refine: refine.clone(),
+                json: should_output_json(global_json, *json),
+            });
+        }
+        if let Some((corpus, cmd::print_corpus::PrintCommand::Search(a))) = self.print_corpus() {
+            return Some(a.local_search(corpus, should_output_json(global_json, a.json)));
+        }
+        let source = match self {
+            Commands::GretilSearch { .. } => "gretil",
+            Commands::SaritSearch { .. } => "sarit",
+            Commands::MuktabodhaSearch { .. } => "muktabodha",
+            Commands::ResearchSearch { .. } => "research",
+            Commands::TipitakaSearch { .. } => "tipitaka",
+            _ => return None,
+        };
+        let found = match self {
+            Commands::ResearchSearch { collection, .. } => collection.clone(),
+            _ => None,
+        };
+        match self {
+            Commands::GretilSearch {
+                query,
+                loose,
+                max_results,
+                offset,
+                max_matches_per_file,
+                refine,
+                json,
+            }
+            | Commands::SaritSearch {
+                query,
+                loose,
+                max_results,
+                offset,
+                max_matches_per_file,
+                refine,
+                json,
+            }
+            | Commands::MuktabodhaSearch {
+                query,
+                loose,
+                max_results,
+                offset,
+                max_matches_per_file,
+                refine,
+                json,
+            }
+            | Commands::TipitakaSearch {
+                query,
+                loose,
+                max_results,
+                offset,
+                max_matches_per_file,
+                refine,
+                json,
+            }
+            | Commands::ResearchSearch {
+                query,
+                loose,
+                max_results,
+                offset,
+                max_matches_per_file,
+                refine,
+                json,
+                ..
+            } => Some(LocalSearch {
+                source: source.into(),
+                query: query.clone(),
+                loose: *loose,
+                max_results: *max_results,
+                offset: *offset,
+                max_matches_per_file: *max_matches_per_file,
+                collection: found,
+                refine: refine.clone(),
+                json: should_output_json(global_json, *json),
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -2091,7 +2245,7 @@ fn normalize_argv(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> 
                 .get(i + 1)
                 .map(|a| a.to_string_lossy().replace('_', "-"))
             {
-                if src != "all" && src != "local" {
+                if src != "all" && src != "local" && !src.contains(',') {
                     argv.drain(i..=i + 1);
                     argv[sub_ix] = format!("{}-search", src).into();
                 }
@@ -2120,11 +2274,20 @@ fn normalize_argv(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> 
             || sub.ends_with("-pipeline")
             || sub.ends_with("-work-catalog")
             || sub == "resolve"
+            || sub == "trace"
             || sub == "search";
         if takes_id {
             argv.insert(sub_ix + 1, "--id".into());
         } else if takes_query {
-            argv.insert(sub_ix + 1, "--query".into());
+            // 引用符で囲まずに並べた語も、まとめて一つの検索語にする。
+            let is_word = |a: &std::ffi::OsString| {
+                let a = a.to_string_lossy();
+                !a.starts_with('-') || (a.len() > 2 && !a.starts_with("--"))
+            };
+            let words = argv[sub_ix + 1..].iter().take_while(|a| is_word(a));
+            let words: Vec<_> = words.cloned().collect();
+            let query = words.join(std::ffi::OsStr::new(" "));
+            argv.splice(sub_ix + 1..=sub_ix + words.len(), ["--query".into(), query]);
         }
     }
     argv
@@ -2211,98 +2374,6 @@ fn run_cli() -> i32 {
     // Transparent resident daemon forwarding: if `buddha daemon` is running on this BUDDHA_DIR,
     // route read-only local query commands over the Unix socket to reuse warm mmaps (~1ms).
     let daemon_query: Option<cmd::daemon::DaemonQuery> = match &cli.command {
-        Commands::CbetaSearch {
-            query,
-            max_results,
-            offset,
-            max_matches_per_file,
-            sort,
-            json,
-        } => Some(cmd::daemon::DaemonQuery::CbetaSearch {
-            query: query.clone(),
-            max_results: *max_results,
-            offset: *offset,
-            max_matches_per_file: *max_matches_per_file,
-            sort: sort.clone(),
-            json: should_output_json(global_json, *json),
-        }),
-        Commands::GretilSearch {
-            query,
-            loose,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => Some(cmd::daemon::DaemonQuery::GretilSearch {
-            query: query.clone(),
-            loose: *loose,
-            max_results: *max_results,
-            offset: *offset,
-            max_matches_per_file: *max_matches_per_file,
-            json: should_output_json(global_json, *json),
-        }),
-        Commands::SaritSearch {
-            query,
-            loose,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => Some(cmd::daemon::DaemonQuery::SaritSearch {
-            query: query.clone(),
-            loose: *loose,
-            max_results: *max_results,
-            offset: *offset,
-            max_matches_per_file: *max_matches_per_file,
-            json: should_output_json(global_json, *json),
-        }),
-        Commands::MuktabodhaSearch {
-            query,
-            loose,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => Some(cmd::daemon::DaemonQuery::MuktabodhaSearch {
-            query: query.clone(),
-            loose: *loose,
-            max_results: *max_results,
-            offset: *offset,
-            max_matches_per_file: *max_matches_per_file,
-            json: should_output_json(global_json, *json),
-        }),
-        Commands::ResearchSearch {
-            query,
-            collection,
-            loose,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => Some(cmd::daemon::DaemonQuery::ResearchSearch {
-            query: query.clone(),
-            collection: collection.clone(),
-            loose: *loose,
-            max_results: *max_results,
-            offset: *offset,
-            max_matches_per_file: *max_matches_per_file,
-            json: should_output_json(global_json, *json),
-        }),
-        Commands::TipitakaSearch {
-            query,
-            loose,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => Some(cmd::daemon::DaemonQuery::TipitakaSearch {
-            query: query.clone(),
-            loose: *loose,
-            max_results: *max_results,
-            offset: *offset,
-            max_matches_per_file: *max_matches_per_file,
-            json: should_output_json(global_json, *json),
-        }),
         Commands::Search {
             query,
             source,
@@ -2310,6 +2381,7 @@ fn run_cli() -> i32 {
             offset,
             loose,
             max_matches_per_file,
+            refine,
         } => Some(cmd::daemon::DaemonQuery::Search {
             query: query.clone(),
             source: source.clone(),
@@ -2317,6 +2389,21 @@ fn run_cli() -> i32 {
             offset: *offset,
             loose: *loose,
             max_matches_per_file: *max_matches_per_file,
+            refine: refine.clone(),
+            json: should_output_json(global_json, false),
+        }),
+        Commands::Trace {
+            passage,
+            source,
+            scope,
+            max_results,
+            sort,
+        } => Some(cmd::daemon::DaemonQuery::Trace {
+            text: passage.clone(),
+            source: source.clone(),
+            scope: scope.clone(),
+            max_results: *max_results,
+            by_date: sort == "date",
             json: should_output_json(global_json, false),
         }),
         Commands::BatchSearch {
@@ -2389,19 +2476,9 @@ fn run_cli() -> i32 {
             include_notes: *include_notes,
             json: should_output_json(global_json, false),
         }),
-        other => match other.print_corpus() {
-            Some((corpus, cmd::print_corpus::PrintCommand::Search(a))) => {
-                Some(cmd::daemon::DaemonQuery::PrintSearch {
-                    source: corpus.source.to_string(),
-                    query: a.query.clone(),
-                    max_results: a.max_results,
-                    offset: a.offset,
-                    max_matches_per_file: a.max_matches_per_file,
-                    json: should_output_json(global_json, a.json),
-                })
-            }
-            _ => None,
-        },
+        other => other
+            .local_search(global_json)
+            .map(cmd::daemon::DaemonQuery::LocalSearch),
     };
     if let Some(dq) = daemon_query {
         if let Some((exit_code, stdout, stderr)) = cmd::daemon::try_forward(dq) {
@@ -2465,22 +2542,35 @@ fn run_cli() -> i32 {
                 offset,
                 loose,
                 max_matches_per_file,
+                refine,
             } => {
-                if buddha_core::text_utils::looks_like_user_regex(&query) {
-                    regex::Regex::new(&query)
-                        .map_err(|e| anyhow::anyhow!("invalid argument: {e}"))?;
-                }
-                cmd::common::print_operation(
-                    buddha_core::operations::search_all(
-                        &query,
-                        source.as_deref() == Some("all"),
-                        max_results,
-                        offset,
-                        loose,
-                        max_matches_per_file,
-                    ),
-                    should_output_json(global_json, false),
+                let value = cmd::local_search::search_all(
+                    query,
+                    source,
+                    max_results,
+                    offset,
+                    loose,
+                    max_matches_per_file,
+                    refine,
                 )?;
+                cmd::common::print_operation(value, should_output_json(global_json, false))?;
+            }
+            Commands::Trace {
+                passage,
+                source,
+                scope,
+                max_results,
+                sort,
+            } => {
+                let value = buddha_core::operations::trace(
+                    &passage,
+                    source.as_deref(),
+                    &scope,
+                    max_results,
+                    sort == "date",
+                )
+                .map_err(anyhow::Error::msg)?;
+                cmd::common::print_operation(value, should_output_json(global_json, false))?;
             }
             Commands::BatchSearch {
                 queries,
@@ -2873,23 +2963,6 @@ fn run_cli() -> i32 {
                 };
                 cmd_gretil::gretil_pipeline(&tmp)?;
             }
-            Commands::GretilSearch {
-                query,
-                loose,
-                max_results,
-                offset,
-                max_matches_per_file,
-                json,
-            } => {
-                cmd_gretil::gretil_search(
-                    &query,
-                    loose,
-                    max_results,
-                    offset,
-                    max_matches_per_file,
-                    should_output_json(global_json, json),
-                )?;
-            }
             Commands::MuktabodhaTitleSearch { query, limit, json } => {
                 cmd_muktabodha::muktabodha_title_search(
                     &query,
@@ -2940,23 +3013,6 @@ fn run_cli() -> i32 {
                     json: should_output_json(global_json, json),
                 };
                 cmd_muktabodha::muktabodha_fetch(&tmp)?;
-            }
-            Commands::MuktabodhaSearch {
-                query,
-                loose,
-                max_results,
-                offset,
-                max_matches_per_file,
-                json,
-            } => {
-                cmd_muktabodha::muktabodha_search(
-                    &query,
-                    loose,
-                    max_results,
-                    offset,
-                    max_matches_per_file,
-                    should_output_json(global_json, json),
-                )?;
             }
             Commands::ResearchTitleSearch {
                 query,
@@ -3015,25 +3071,6 @@ fn run_cli() -> i32 {
                 };
                 cmd_research::research_fetch(&tmp)?;
             }
-            Commands::ResearchSearch {
-                query,
-                collection,
-                loose,
-                max_results,
-                offset,
-                max_matches_per_file,
-                json,
-            } => {
-                cmd_research::research_search(
-                    &query,
-                    collection.as_deref(),
-                    loose,
-                    max_results,
-                    offset,
-                    max_matches_per_file,
-                    should_output_json(global_json, json),
-                )?;
-            }
             Commands::SaritTitleSearch { query, limit, json } => {
                 cmd_sarit::sarit_title_search(
                     &query,
@@ -3084,23 +3121,6 @@ fn run_cli() -> i32 {
                     json: should_output_json(global_json, json),
                 };
                 cmd_sarit::sarit_fetch(&tmp)?;
-            }
-            Commands::SaritSearch {
-                query,
-                loose,
-                max_results,
-                offset,
-                max_matches_per_file,
-                json,
-            } => {
-                cmd_sarit::sarit_search(
-                    &query,
-                    loose,
-                    max_results,
-                    offset,
-                    max_matches_per_file,
-                    should_output_json(global_json, json),
-                )?;
             }
             Commands::ShokuShinzenIndex { root, out } => {
                 cmd::print_corpus::legacy_index(
@@ -3518,7 +3538,23 @@ fn run_cli() -> i32 {
                 };
                 let mut bloom_built = serde_json::Map::new();
                 let mut photon_built = serde_json::Map::new();
+                let mut full_text = serde_json::Map::new();
                 for target in bloom_targets {
+                    match buddha_core::concord::build(target) {
+                        Some(Ok(built)) => {
+                            progress!(
+                                "[rebuild] Built {} full-text index ({} files, {} MB)",
+                                target,
+                                built.docs,
+                                built.file_bytes >> 20
+                            );
+                            full_text.insert(target.to_string(), serde_json::json!(built.docs));
+                        }
+                        Some(Err(e)) => {
+                            eprintln!("[error] {target} full-text index failed: {e}");
+                        }
+                        None => {}
+                    }
                     if let Some((path, files)) = buddha_core::build_corpus_bloom_for_source(target)
                     {
                         progress!(
@@ -3550,6 +3586,7 @@ fn run_cli() -> i32 {
                     "photon".to_string(),
                     serde_json::Value::Object(photon_built),
                 );
+                summary.insert("fullText".to_string(), serde_json::Value::Object(full_text));
                 summary.insert("rebuilt".to_string(), serde_json::json!(rebuilt));
                 println!("{}", serde_json::to_string(&summary)?);
             }
@@ -3650,42 +3687,15 @@ fn run_cli() -> i32 {
                 let t = extract_text(&xml);
                 println!("{}", t);
             }
-            Commands::CbetaSearch {
-                query,
-                max_results,
-                offset,
-                max_matches_per_file,
-                sort,
-                json,
-            } => {
-                let order = sort
-                    .parse::<buddha_core::GrepOrder>()
-                    .map_err(anyhow::Error::msg)?;
-                cmd_cbeta::cbeta_search(
-                    &query,
-                    max_results,
-                    offset,
-                    max_matches_per_file,
-                    order,
-                    should_output_json(global_json, json),
-                )?;
-            }
-            Commands::TipitakaSearch {
-                query,
-                loose,
-                max_results,
-                offset,
-                max_matches_per_file,
-                json,
-            } => {
-                cmd_tipitaka::tipitaka_search(
-                    &query,
-                    loose,
-                    max_results,
-                    offset,
-                    max_matches_per_file,
-                    should_output_json(global_json, json),
-                )?;
+            Commands::CbetaSearch { .. }
+            | Commands::GretilSearch { .. }
+            | Commands::SaritSearch { .. }
+            | Commands::MuktabodhaSearch { .. }
+            | Commands::ResearchSearch { .. }
+            | Commands::TipitakaSearch { .. } => {
+                if let Some(search) = cli.command.local_search(global_json) {
+                    print!("{}", search.run()?);
+                }
             }
             Commands::JozenSearch {
                 query,
@@ -4442,6 +4452,14 @@ pub(crate) fn load_or_build_muktabodha_index_cli() -> Vec<buddha_core::IndexEntr
 }
 
 pub(crate) fn load_or_build_research_index_cli() -> Vec<buddha_core::IndexEntry> {
+    let mut entries = read_or_build_research_index();
+    if !buddha_core::article::jstage_available() {
+        entries.retain(|e| !buddha_core::article::is_jstage_id(&e.id));
+    }
+    entries
+}
+
+fn read_or_build_research_index() -> Vec<buddha_core::IndexEntry> {
     let out = cache_dir().join("research-index.json");
     if let Some(v) = load_index_entries_fast(&out) {
         let missing = v
@@ -4461,7 +4479,9 @@ pub(crate) fn load_or_build_research_index_cli() -> Vec<buddha_core::IndexEntry>
         }
     }
     let entries = build_research_index(&research_root());
-    write_index_entries_with_bin(&out, &entries);
+    if !buddha_core::article::research_offline() {
+        write_index_entries_with_bin(&out, &entries);
+    }
     entries
 }
 
@@ -4821,6 +4841,7 @@ pub(crate) fn sniff_xml_encoding(head: &[u8]) -> Option<String> {
 
 //
 mod cmd;
+use cmd::local_search::{LocalSearch, RefineArgs};
 use cmd::{
     cbeta as cmd_cbeta, gretil as cmd_gretil, muktabodha as cmd_muktabodha,
     research as cmd_research, sarit as cmd_sarit, tipitaka as cmd_tipitaka,

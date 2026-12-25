@@ -3,6 +3,7 @@ pub(crate) mod common;
 pub mod daemon;
 pub mod gretil;
 pub mod jozen;
+pub mod local_search;
 pub mod muktabodha;
 pub mod print_corpus;
 pub mod research;

@@ -4,7 +4,7 @@ use crate::{
     SliceArgs,
 };
 use buddha_core::path_resolver::gretil_root;
-use buddha_core::{extract_text_opts, gretil_grep, list_heads_generic};
+use buddha_core::{extract_text_opts, list_heads_generic};
 
 pub fn gretil_title_search(query: &str, limit: usize, json: bool) -> anyhow::Result<()> {
     let idx = load_or_build_gretil_index_cli();
@@ -161,8 +161,20 @@ pub fn gretil_pipeline(args: &crate::Commands) -> anyhow::Result<()> {
     {
         let q = buddha_core::text_utils::indic_query_pattern(query, *loose);
         let root = gretil_root();
-        let results = gretil_grep(&root, &q, usize::MAX, *max_matches_per_file);
-        let (results, total) = buddha_core::paginate_grep_results(results, *offset, *max_results);
+        let page = buddha_core::operations::grep_page(
+            "gretil",
+            &root,
+            &buddha_core::concord::report::Request {
+                query,
+                loose: *loose,
+                offset: *offset,
+                max_results: *max_results,
+                max_matches: *max_matches_per_file,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("invalid argument: {e}"))?;
+        let (results, total) = (page.results, page.total);
         let mut content_items: Vec<serde_json::Value> = Vec::new();
         let mut meta = serde_json::json!({
             "searchPattern": q,
@@ -366,30 +378,4 @@ pub fn gretil_pipeline(args: &crate::Commands) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-pub fn gretil_search(
-    query: &str,
-    loose: bool,
-    max_results: usize,
-    offset: usize,
-    max_matches_per_file: usize,
-    json: bool,
-) -> anyhow::Result<()> {
-    let q = buddha_core::text_utils::indic_query_pattern(query, loose);
-    let results = gretil_grep(&gretil_root(), &q, usize::MAX, max_matches_per_file);
-    let (results, total) = buddha_core::paginate_grep_results(results, offset, max_results);
-    super::common::indic_grep_summary(
-        "gretil-fetch",
-        Some(total),
-        &q,
-        query,
-        loose,
-        &results,
-        "Use gretil-fetch with the file_id to get full content",
-        json,
-        super::common::SearchExtra::None,
-        offset,
-        serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file,"loose":loose}),
-    )
 }

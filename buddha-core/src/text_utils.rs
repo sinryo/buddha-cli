@@ -610,9 +610,19 @@ pub fn cjk_variant_group_str(ch: char) -> Option<&'static str> {
 }
 
 pub fn cjk_canonical_char(ch: char) -> char {
-    cjk_variant_group(ch)
-        .and_then(|g| g.chars().next())
-        .unwrap_or(ch)
+    // 長い本文を一字ずつ畳むので、よく出る範囲は表を引くだけにする。
+    const TABLED: std::ops::Range<u32> = 0x3000..0xa000;
+    static TABLE: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
+    let canonical = |ch: char| {
+        cjk_variant_group(ch)
+            .and_then(|g| g.chars().next())
+            .unwrap_or(ch)
+    };
+    if !TABLED.contains(&(ch as u32)) {
+        return canonical(ch);
+    }
+    TABLE.get_or_init(|| TABLED.filter_map(char::from_u32).map(canonical).collect())
+        [(ch as u32 - TABLED.start) as usize]
 }
 
 pub fn is_query_punct_char(c: char) -> bool {

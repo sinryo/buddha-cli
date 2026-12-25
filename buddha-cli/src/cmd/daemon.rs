@@ -1,21 +1,16 @@
 //! Lightweight local Unix-domain-socket resident daemon (`buddha daemon start|stop|status`).
 //!
-//! Keeps PHOTON `*-inv.bin`, `*-norm.bin`, and work catalogs memory-mapped and warm across
+//! Keeps the full-text indexes and work catalogs memory-mapped and warm across
 //! repeated CLI invocations, eliminating repeated mmap page-fault and regex/setup overhead.
 //! All supported commands render to `String` with zero global stdout mutation so concurrent
 //! connections never race.
 
-use crate::cmd::cbeta::cbeta_match_pattern;
-use crate::cmd::common::{corpus_grep_summary_to_string, operation_to_string, SearchExtra};
-use crate::regex_utils::{compile_query, FuzzyMode};
+use crate::cmd::common::operation_to_string;
+use crate::cmd::local_search::{LocalSearch, RefineArgs};
 use buddha_core::path_resolver::{
     cache_dir, cbeta_root, gretil_root, muktabodha_root, research_root, sarit_root, tipitaka_root,
 };
 use buddha_core::photon_index::{load_inverted_index, load_norm_stream};
-use buddha_core::{
-    cbeta_grep_ordered_page, gretil_grep, muktabodha_grep, paginate_grep_results, research_grep,
-    sarit_grep, tipitaka_grep, GrepOrder,
-};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -24,61 +19,13 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum DaemonQuery {
-    CbetaSearch {
-        query: String,
+    LocalSearch(LocalSearch),
+    Trace {
+        text: String,
+        source: Option<String>,
+        scope: Vec<String>,
         max_results: usize,
-        offset: usize,
-        max_matches_per_file: usize,
-        sort: String,
-        json: bool,
-    },
-    GretilSearch {
-        query: String,
-        loose: bool,
-        max_results: usize,
-        offset: usize,
-        max_matches_per_file: usize,
-        json: bool,
-    },
-    SaritSearch {
-        query: String,
-        loose: bool,
-        max_results: usize,
-        offset: usize,
-        max_matches_per_file: usize,
-        json: bool,
-    },
-    MuktabodhaSearch {
-        query: String,
-        loose: bool,
-        max_results: usize,
-        offset: usize,
-        max_matches_per_file: usize,
-        json: bool,
-    },
-    ResearchSearch {
-        query: String,
-        collection: Option<String>,
-        loose: bool,
-        max_results: usize,
-        offset: usize,
-        max_matches_per_file: usize,
-        json: bool,
-    },
-    TipitakaSearch {
-        query: String,
-        loose: bool,
-        max_results: usize,
-        offset: usize,
-        max_matches_per_file: usize,
-        json: bool,
-    },
-    PrintSearch {
-        source: String,
-        query: String,
-        max_results: usize,
-        offset: usize,
-        max_matches_per_file: usize,
+        by_date: bool,
         json: bool,
     },
     Search {
@@ -88,6 +35,7 @@ pub enum DaemonQuery {
         offset: usize,
         loose: bool,
         max_matches_per_file: usize,
+        refine: RefineArgs,
         json: bool,
     },
     BatchSearch {
@@ -154,7 +102,7 @@ struct DaemonResponse {
 
 /// 要求や応答の中身が変わったら上げる。入れ替え前から動いている古い常駐 process に
 /// 新しい CLI の問いを渡して、古い答えを受け取ることを防ぐ。
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 
 pub fn socket_path() -> PathBuf {
     cache_dir().join(format!("buddha-v{PROTOCOL}.sock"))
@@ -185,6 +133,11 @@ pub fn warm_indexes() -> Vec<String> {
             if !root.is_dir() {
                 return None;
             }
+            // 全文索引があれば、題名の表まで読んでおく。無いときだけ旧い索引を開く。
+            if let Some(index) = buddha_core::concord::open(name) {
+                index.titles();
+                return Some((*name).to_string());
+            }
             let mut loaded_any = false;
             if load_inverted_index(name, root).is_some() {
                 loaded_any = true;
@@ -205,235 +158,24 @@ pub fn warm_indexes() -> Vec<String> {
 
 fn execute_query(q: DaemonQuery) -> anyhow::Result<String> {
     match q {
-        DaemonQuery::CbetaSearch {
-            query,
-            max_results,
-            offset,
-            max_matches_per_file,
-            sort,
-            json,
-        } => {
-            let root = cbeta_root();
-            if !root.exists() {
-                anyhow::bail!("Cbeta data unavailable; run buddha init or install the corpus");
-            }
-            let order = sort.parse::<GrepOrder>().map_err(anyhow::Error::msg)?;
-            let compiled = compile_query(&query, FuzzyMode::CjkVariant, false, false).0;
-            let (results, total) = cbeta_grep_ordered_page(
-                &root,
-                &cbeta_match_pattern(&query, &compiled),
-                offset,
-                max_results,
-                max_matches_per_file,
-                order,
-            );
-            corpus_grep_summary_to_string(
-                "cbeta-fetch",
-                Some(total),
-                &compiled,
-                &query,
-                &results,
-                "Use cbeta-fetch with the file_id and recommended parts to get full content",
-                json,
-                SearchExtra::RecommendedParts,
-                None,
-                offset,
-                serde_json::json!({
-                    "query": query,
-                    "maxResults": max_results,
-                    "maxMatchesPerFile": max_matches_per_file,
-                    "sort": match order {
-                        GrepOrder::Canon => "canon",
-                        GrepOrder::Matches => "matches",
-                        GrepOrder::Smart => "smart",
-                    }
-                }),
-            )
-        }
-        DaemonQuery::GretilSearch {
-            query,
-            loose,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => {
-            let root = gretil_root();
-            if !root.exists() {
-                anyhow::bail!("Gretil data unavailable; run buddha init or install the corpus");
-            }
-            let pat = buddha_core::text_utils::indic_query_pattern(&query, loose);
-            let results = gretil_grep(&root, &pat, usize::MAX, max_matches_per_file);
-            let (results, total) = paginate_grep_results(results, offset, max_results);
-            corpus_grep_summary_to_string(
-                "gretil-fetch",
-                Some(total),
-                &pat,
-                &query,
-                &results,
-                "Use gretil-fetch with the file_id to get full content",
-                json,
-                SearchExtra::None,
-                Some(loose),
-                offset,
-                serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file,"loose":loose}),
-            )
-        }
-        DaemonQuery::SaritSearch {
-            query,
-            loose,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => {
-            let root = sarit_root();
-            if !root.exists() {
-                anyhow::bail!("Sarit data unavailable; run buddha init or install the corpus");
-            }
-            let pat = buddha_core::text_utils::indic_query_pattern(&query, loose);
-            let results = sarit_grep(&root, &pat, usize::MAX, max_matches_per_file);
-            let (results, total) = paginate_grep_results(results, offset, max_results);
-            corpus_grep_summary_to_string(
-                "sarit-fetch",
-                Some(total),
-                &pat,
-                &query,
-                &results,
-                "Use sarit-fetch with the file_id to get full content",
-                json,
-                SearchExtra::None,
-                Some(loose),
-                offset,
-                serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file,"loose":loose}),
-            )
-        }
-        DaemonQuery::MuktabodhaSearch {
-            query,
-            loose,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => {
-            let root = muktabodha_root();
-            if !root.exists() {
-                anyhow::bail!("Muktabodha data unavailable; run buddha init or install the corpus");
-            }
-            let pat = buddha_core::text_utils::indic_query_pattern(&query, loose);
-            let results = muktabodha_grep(&root, &pat, usize::MAX, max_matches_per_file);
-            let (results, total) = paginate_grep_results(results, offset, max_results);
-            corpus_grep_summary_to_string(
-                "muktabodha-fetch",
-                Some(total),
-                &pat,
-                &query,
-                &results,
-                "Use muktabodha-fetch with the file_id to get full content",
-                json,
-                SearchExtra::None,
-                Some(loose),
-                offset,
-                serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file,"loose":loose}),
-            )
-        }
-        DaemonQuery::ResearchSearch {
-            query,
-            collection,
-            loose,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => {
-            let root = research_root();
-            if !root.exists() {
-                anyhow::bail!("Research data unavailable; run buddha init or install the corpus");
-            }
-            let pat = buddha_core::text_utils::indic_query_pattern(&query, loose);
-            let results = research_grep(
-                &root,
-                &pat,
-                collection.as_deref(),
-                usize::MAX,
-                max_matches_per_file,
-            );
-            let (results, total) = paginate_grep_results(results, offset, max_results);
-            let mut cont = serde_json::json!({
-                "query": query,
-                "maxResults": max_results,
-                "maxMatchesPerFile": max_matches_per_file,
-                "loose": loose
-            });
-            if let Some(col) = collection.as_deref().filter(|s| !s.trim().is_empty()) {
-                cont["collection"] = serde_json::json!(col);
-            }
-            corpus_grep_summary_to_string(
-                "research-fetch",
-                Some(total),
-                &pat,
-                &query,
-                &results,
-                "Use research-fetch with the RS:... file_id to read the full content",
-                json,
-                SearchExtra::None,
-                Some(loose),
-                offset,
-                cont,
-            )
-        }
-        DaemonQuery::TipitakaSearch {
-            query,
-            loose,
-            max_results,
-            offset,
-            max_matches_per_file,
-            json,
-        } => {
-            let root = tipitaka_root();
-            if !root.exists() {
-                anyhow::bail!("Tipitaka data unavailable; run buddha init or install the corpus");
-            }
-            let pat = buddha_core::text_utils::indic_query_pattern(&query, loose);
-            let results = tipitaka_grep(&root, &pat, usize::MAX, max_matches_per_file);
-            let (results, total) = paginate_grep_results(results, offset, max_results);
-            corpus_grep_summary_to_string(
-                "tipitaka-fetch",
-                Some(total),
-                &pat,
-                &query,
-                &results,
-                "Use tipitaka-fetch with the file_id to get full content",
-                json,
-                SearchExtra::Structure,
-                Some(loose),
-                offset,
-                serde_json::json!({"query":query,"maxResults":max_results,"maxMatchesPerFile":max_matches_per_file,"loose":loose}),
-            )
-        }
-        DaemonQuery::PrintSearch {
+        DaemonQuery::LocalSearch(search) => search.run(),
+        DaemonQuery::Trace {
+            text,
             source,
-            query,
+            scope,
             max_results,
-            offset,
-            max_matches_per_file,
+            by_date,
             json,
         } => {
-            let corpus = buddha_core::print_corpus::corpus(&source)
-                .filter(|c| c.available())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "{source} data unavailable; run buddha init or install the corpus"
-                    )
-                })?;
-            super::print_corpus::search_to_string(
-                corpus,
-                &query,
+            let val = buddha_core::operations::trace(
+                &text,
+                source.as_deref(),
+                &scope,
                 max_results,
-                offset,
-                max_matches_per_file,
-                json,
+                by_date,
             )
+            .map_err(anyhow::Error::msg)?;
+            operation_to_string(val, json)
         }
         DaemonQuery::Search {
             query,
@@ -442,21 +184,20 @@ fn execute_query(q: DaemonQuery) -> anyhow::Result<String> {
             offset,
             loose,
             max_matches_per_file,
+            refine,
             json,
-        } => {
-            if buddha_core::text_utils::looks_like_user_regex(&query) {
-                regex::Regex::new(&query).map_err(|e| anyhow::anyhow!("invalid argument: {e}"))?;
-            }
-            let val = buddha_core::operations::search_all(
-                &query,
-                source.as_deref() == Some("all"),
+        } => operation_to_string(
+            super::local_search::search_all(
+                query,
+                source,
                 max_results,
                 offset,
                 loose,
                 max_matches_per_file,
-            );
-            operation_to_string(val, json)
-        }
+                refine,
+            )?,
+            json,
+        ),
         DaemonQuery::BatchSearch {
             queries,
             source,
@@ -626,6 +367,7 @@ mod unix_impl {
             let _ = std::fs::remove_file(&sock);
         }
 
+        buddha_core::concord::stay_resident();
         let warmed = Arc::new(warm_indexes());
         let listener = UnixListener::bind(&sock)?;
         let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
