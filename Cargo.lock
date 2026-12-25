@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "buddha"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "anyhow",
  "buddha-core",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "buddha-core"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "encoding_rs",
  "glob",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "buddha-mcp"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "anyhow",
  "buddha-core",

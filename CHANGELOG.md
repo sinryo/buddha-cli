@@ -4,8 +4,36 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-25
+
+### Added
+- `verify` now matches quotes inside inline notes (割注) of the print collections with `--include-notes` / `includeNotes`. Body quotes that continue across a note still match. The MCP `verify` schema now lists `includeNotes`.
+- **Full-text index (`BUDCON04`, `*-concord.bin`)** for all ten local corpora, built by `buddha index-rebuild`. Queries match across line and page breaks, punctuation, reading aids and character variants, and inside Sanskrit and Pali compounds. Notes and variant readings are indexed separately and labelled with `matchedIn`. `BUDDHA_DISABLE_CONCORD=1` returns to the previous engine.
+- Query operators: `A B` (near each other, `--within`), `A|B`, `-C`. `--in` limits a search to a canon, volume, text number, division, dynasty, translator, decade or title word; `--sort` takes `relevance`, `canon`, `date` or `matches`. All are available in the CLI and MCP.
+- `trace` (CLI and MCP): finds the sources, quotations and parallels of a sentence or paragraph. The oldest close match is always reported (`oldest`), and Japanese authors are ordered by year of birth.
+- A search without matches lists the nearest passages as `closest`.
+- `verify` returns `closestInText` (the wording actually found), `elsewhere` (other texts that contain the quote) and `spansPages` (a quote that continues onto the next page). Text output shows the first two as `closest in this text` and `elsewhere`.
+- `scripts/import-sat-cache.py` turns cached SAT responses into `$BUDDHA_DIR/SAT` (or `BUDDHA_SAT_DIR`), which `cbeta` reads as Taishō vols. 56–84.
+- `scripts/import-jstage.py` imports a local J-STAGE archive into `RESEARCH/JSTAGE`. Papers are cited by author, title, journal and printed page (`printedPage`). They are searched only when they are installed, like the print collections: otherwise Japanese queries leave `research` out and list it under `skipped`, and a search limited to `JSTAGE` reports that the data is unavailable.
+
+### Changed
+- `buddha search` accepts several unquoted words as one query.
+- Regular expressions and `--loose` searches use the same index.
+- Citations within a single line no longer repeat the line number (`T15p806c19`, not `T15p806c19-19`).
+
+### Fixed
+- `continue:` commands keep every `--in` value when a search has more than one.
+- Search indexes are no longer rebuilt and saved while a collection under `RESEARCH` is on a disconnected disk, so its titles and texts are still found when the disk returns.
+- `buddha ... | head` ends quietly instead of printing a panic message.
+- `verify --id T0220` finds quotes in whichever volume of a divided text contains them.
+- `verify` with a work ID reports `locationMismatch` when the quote is on a shared page but belongs to another work.
+- `verify` on the print collections no longer returns a neighbouring note or the next line's reading aids as part of `text`, and a correct `--lb` is no longer reported as `locationMismatch`.
+
 ### Removed
 - Unused SHINZEN / SHOKU_SHINZEN work-list and summary TSV files from `buddha-core/src`. Work data comes from `catalog/*.tsv` in the local corpus.
+
+### Changed
+- Version bumped: `buddha-core` 1.3.0, `buddha` 1.3.0, `buddha-mcp` 1.3.0.
 
 ## [1.2.0] - 2026-12-22
 

@@ -28,8 +28,11 @@
 主要特點:
 
 - 已知文本 ID 時可直接擷取，這是最快路徑。
-- 透過 PHOTON 概念的階層加速（倒排索引 `*-inv.bin`、預正規化串流 `*-norm.bin`、無正規表示式 Indic `--loose` 比對、可選常駐 `buddha daemon`），本機搜尋可達 5–10ms 級別，批次多查詢 `batch-search` 最高可加速 17 倍。
+- 查詢詞可跨越換行、換頁、標點、訓點與異體字比對；注釋與校勘異文也能搜尋，結果會標明命中的部分。
+- 全文索引（`*-concord.bin`）讓一般查詢在每個語料庫只需數毫秒至數十毫秒。
+- 沒有全文索引時，改用原有的階層加速（倒排索引 `*-inv.bin`、預正規化串流 `*-norm.bin`、無正規表示式 Indic `--loose` 比對）。可選的常駐 `buddha daemon` 會讓索引保持載入。
 - `buddha outline <ID> --query <關鍵詞>` 可先掌握卷／品結構與各節命中分布再精準 `fetch`；`cbeta-search --sort smart` 優先呈現主要經論並降低純校勘記命中。
+- `trace` 可找出一句或一段文字的出處、引用與相近段落，字句略有不同也能找到。
 - 一次 `search` 就能搜尋所有已安裝的本機語料庫；引用前可用 `verify` 核對原文。
 - 搜尋結果包含行錨點與可執行的 `nextActions`（舊格式為 `_meta.fetchSuggestions`），方便以少量 token 接續擷取。
 - CBETA 搜尋會正規化常見新舊字形，讓現代表記也較容易命中大藏經本文。
@@ -85,6 +88,7 @@ unified MCP tools 預設啟用（以 `BUDDHA_UNIFIED_TOOLS=0` 停用）。
 | 工具 | 用途 |
 |------|------|
 | `search` | 全文搜尋。省略 `source` 或傳入 `"local"` 時，依查詢詞的文字種類搜尋已安裝的本機語料庫；`source: "all"` 則搜尋所有已安裝的本機語料庫。也可指定單一語料庫（`cbeta`、`tipitaka`、`gretil`、`sarit`、`muktabodha`、`shinzen`、`shoku_shinzen`、`kobo_zenshu`、`teihon_kobo_zenshu`）或線上的 `sat` / `jozen`。以 `offset` 翻到後續的相符檔案；`loose: true` 忽略拉丁字母的變音符號與大小寫 |
+| `trace` | 尋找一句或一段文字的來源，回傳出處、引用與相近段落，並附位置、相似度、時代與涵蓋範圍 |
 | `fetch` | 以 `id` 擷取文本（可搭配 `lb`、`lineNumber`、字元範圍等）；或以 `ids` 一次擷取最多 10 個本機 ID，每個 ID 可附 `ID@lb` / `ID:行號` 位置（預設每筆最多 2000 字） |
 | `verify` | 以校訂後的本機文本核對引文，回傳 `exact` / `variant` / `partial` / `not_found`、位置與出處 |
 | `work_catalog` | 在 `shinzen` / `shoku_shinzen` / `kobo_zenshu` / `teihon_kobo_zenshu` 依書名或作者尋找作品，回傳 `SZW` / `SKZW` / `KDZW` / `KDTW` 與可執行的下一步 |
@@ -95,9 +99,9 @@ unified MCP tools 預設啟用（以 `BUDDHA_UNIFIED_TOOLS=0` 停用）。
 
 結果中的可讀文字（擷取的本文或搜尋結果清單）同時放在 `content` 與 `structuredContent.text`，讓只把 `structuredContent` 交給模型的客戶端也讀得到。`structuredContent` 另含狀態、分頁位置、出處、錯誤與可執行的 `nextActions`。若想縮小回應，設定 `BUDDHA_MCP_STRUCTURED_TEXT=0` 即可省略 `structuredContent.text`。
 
-跨語料庫的 `search` 依文字種類選擇語料庫：漢字與假名的查詢搜尋 CBETA、SHINZEN、SHOKU_SHINZEN、KOBO_ZENSHU、TEIHON_KOBO_ZENSHU；拉丁字母的查詢（不論有無變音符號）搜尋 Tipitaka、GRETIL、SARIT、MUKTABODHA；兩者混合則全部搜尋。每個語料庫回報相符檔案總數，並在整體 `maxResults` 範圍內列出前幾筆命中。未安裝的語料庫標為 `skipped`；SAT、浄土宗全書與藏文搜尋不會直接執行，而是列為下一步。
+跨語料庫的 `search` 依文字種類選擇語料庫：漢字與假名的查詢搜尋 CBETA、SHINZEN、SHOKU_SHINZEN、KOBO_ZENSHU、TEIHON_KOBO_ZENSHU，已安裝 J-STAGE 論文時也搜尋 RESEARCH；拉丁字母的查詢（不論有無變音符號）搜尋 Tipitaka、GRETIL、SARIT、MUKTABODHA、RESEARCH；兩者混合則全部搜尋。每個語料庫回報相符檔案總數，並在整體 `maxResults` 範圍內列出前幾筆命中。未安裝的語料庫標為 `skipped`；SAT、浄土宗全書與藏文搜尋不會直接執行，而是列為下一步。
 
-`verify` 讀取與 `fetch` 相同的校訂後文本，略過標點與訓點等讀法標記，把引文當作片語比對。`variant` 會列出不同的字組（例如 応/應）。若指定的 `lb` / `lineNumber` 處沒有這段引文，結果會帶 `locationMismatch: true` 與實際位置。最長相符部分至少 2 字且達引文一半時為 `partial`，並回傳該部分；未達此標準則為 `not_found`，附上搜尋建議。只能核對本機語料庫。
+`verify` 讀取與 `fetch` 相同的校訂後文本，略過標點與訓點等讀法標記，把引文當作片語比對。加上 `--include-notes`（MCP 為 `includeNotes: true`）即可核對割注（雙行夾注）中的句子。`variant` 會列出不同的字組（例如 応/應）。若指定的 `lb` / `lineNumber` 處沒有這段引文，結果會帶 `locationMismatch: true` 與實際位置。最長相符部分至少 2 字且達引文一半時為 `partial`，並回傳該部分；未達此標準則為 `not_found`，附上搜尋建議。只能核對本機語料庫。引文與該文獻不符時，`closestInText` 列出該處實際的字句，`elsewhere` 列出確實含有這段引文的其他文獻；跨頁的引文會附上 `spansPages`。
 
 `info` / `profile` 仍可呼叫，但為節省 schema token、避免被誤當成效能測試，預設不列給模型。設定 `BUDDHA_MCP_DIAGNOSTIC_TOOLS=1` 才會列出。工具定義採用有上限的 JSON Schema 與 read-only annotation。給代理的一頁使用說明（`docs/buddha_system_prompt.txt`）可用 `info` 搭配 `section: "system_prompt"` 取得，或呼叫 legacy 的 `buddha_system_prompt` 工具。
 
@@ -119,6 +123,36 @@ buddha search dharma --source all --json
 ```
 
 每個語料庫會列出相符檔案數、前幾筆命中與可直接執行的 `fetch:` 指令，以及取下一頁的 `continue:` 指令。輸出最後會列出另外搜尋 SAT、浄土宗全書與藏文語料的指令。
+
+查詢詞的寫法如下：
+
+| 寫法 | 意義 |
+|------|------|
+| `六大無礙常瑜伽` | 該詞句，不受換行、標點與異體字影響 |
+| `阿字 本不生` | 兩個詞相近出現；以 `--within` 調整距離（預設 30 字） |
+| `大日經\|金剛頂經` | 任一詞 |
+| `阿字 -本不生` | 含有 `阿字`、且全文未出現 `本不生` 的文獻 |
+
+以 `--in` 縮小範圍，以 `--sort` 選擇排序：
+
+```bash
+buddha search 阿字本不生 --source cbeta --in 密教部 --sort date
+buddha search 菩提心 --source cbeta --in 不空 --in -T18
+buddha search 阿字 本不生 --source research --in 1990年代
+```
+
+`--in` 可填藏經或冊次（`T`、`T18`、`X`）、經號（`T0848`）、部類（`密教部`）、朝代或譯者（`唐`、`不空`）、論文年代（`1990年代`），或題名的一部分。開頭加 `-` 則排除該範圍。
+
+沒有完全相符的段落時，會另外以 `closest` 列出最接近的段落。
+
+尋找一句話的出處時使用 `trace`：
+
+```bash
+buddha trace "若人求佛慧 通達菩提心 父母所生身 即證大覺位"
+buddha trace "色不異空空不異色" --sort date --in T
+```
+
+`trace` 先列字句最接近的段落，程度相當時由古至今排列。若字句相近的最古段落未進入清單，會以 `Oldest close match`（JSON 為 `oldest`）附在最後。
 
 引用前先核對原文：
 
@@ -216,7 +250,7 @@ buddha shoku-shinzen-fetch --id SKZW0001 --max-chars 2000 --json
 
 `--offset N`（MCP 為 `offset`，別名 `offs`）會依固定順序略過前 N 個相符檔案。本機搜尋與 pipeline 會回傳 `totalFilesMatched`；還有後續時，另回傳 `nextOffset` 與下一步搜尋動作。使用 `--text` 時第一行會是 `6–10 of 2688 matching files shown; next: --offset 10` 這類格式。offset 等於或超過總數時，回傳附警告的空頁。
 
-一般查詢詞會跨換行與標記以片語比對；在 CBETA 與四種活字叢書（SHINZEN、SHOKU_SHINZEN、KOBO_ZENSHU、TEIHON_KOBO_ZENSHU）中，`A|B` 形式也一樣。其他含正規表示式符號的查詢以正規表示式執行，只在單行內相符；回應的 `_meta.queryMode`（`phrase`、`regex`、`loose`）可分辨模式，使用正規表示式時會附上不跨行的警告。Tipitaka、GRETIL、SARIT、MUKTABODHA 的搜尋把 NFC 與 NFD、`ṃ` 與 `ṁ` 視為相同；加上 `--loose`（`gretil-pipeline` 也支援，MCP 為 `loose: true`）會再忽略變音符號與大小寫，並接受 Harvard-Kyoto 轉寫，例如 `dharmakaya` 可找到 `dharmakāya`。`--loose` 不能與正規表示式並用；純 ASCII 查詢 0 筆時，會建議改用 `--loose` 重新搜尋。
+一般查詢詞會跨換行與標記以片語比對；在 CBETA 與四種活字叢書（SHINZEN、SHOKU_SHINZEN、KOBO_ZENSHU、TEIHON_KOBO_ZENSHU）中，`A|B` 形式也一樣。其他含正規表示式符號的查詢以正規表示式執行。有全文索引時，正規表示式也能跨換行比對；沒有索引時只在單行內比對，並附上警告。回應的 `_meta.queryMode`（`phrase`、`regex`、`loose`）可分辨模式。Tipitaka、GRETIL、SARIT、MUKTABODHA 的搜尋把 NFC 與 NFD、`ṃ` 與 `ṁ` 視為相同；加上 `--loose`（`gretil-pipeline` 也支援，MCP 為 `loose: true`）會再忽略變音符號與大小寫，並接受 Harvard-Kyoto 轉寫，例如 `dharmakaya` 可找到 `dharmakāya`。`--loose` 不能與正規表示式並用；純 ASCII 查詢 0 筆時，會建議改用 `--loose` 重新搜尋。
 
 四種活字叢書（真言宗全書、続真言宗全書、弘法大師全集增補三版、定本弘法大師全集）採用相同的檔案配置與相同的指令（`shinzen-*`、`shoku-shinzen-*`、`kobo-zenshu-*`、`teihon-kobo-zenshu-*`）：
 
@@ -240,6 +274,24 @@ SAT 的 `startid` 是 detail 擷取用的 `useid`，不是搜尋命中的逐行 
 
 Tibetan fetch 依後端而定。Adarsha 可用 `kdb + sutra/voltext + page` 取得頁面文字；BUDA/BDRC 會優先嘗試 BDRC e-text chunks，受限時退回 BDRC snippet，再退回 RDF/OpenPecha metadata。
 
+大正藏第 56–84 冊與 J-STAGE 論文：
+
+CBETA 未收錄大正藏第 56–84 冊（日本撰述部）。先前以 `sat-fetch` 等指令從 SAT 取得、仍留在快取中的本文，可用下列指令併入 `cbeta`，之後即可同樣搜尋、擷取與核對。過程不會連線。
+
+```bash
+scripts/import-sat-cache.py
+buddha index-rebuild --source cbeta
+buddha fetch T2428 --lb 0381c17 --text
+```
+
+自行保存的 J-STAGE 論文可作為 `research` 的一部分搜尋。`scripts/import-jstage.py` 會抽出本文，結果附上作者、題名、期刊與頁碼。
+
+```bash
+scripts/import-jstage.py --archive <保存位置> --out "$HOME/.buddha/RESEARCH/JSTAGE"
+buddha index-rebuild --source research
+buddha search 声字実相義 --source research --in JSTAGE
+```
+
 管理與探索：
 
 ```bash
@@ -254,7 +306,7 @@ buddha schema --command cbeta-fetch
 buddha version
 ```
 
-`index-rebuild` 會一併更新 `$BUDDHA_DIR/cache` 下的二進位標題索引快取（`*-index.bin`）、PHOTON 倒排索引／預正規化串流（`*-inv.bin`、`*-norm.bin`）與記憶體映射 Bloom 搜尋過濾器（`*-bloom.bin`）。如需除錯可設 `BUDDHA_DISABLE_PHOTON=1`、`BUDDHA_DISABLE_BLOOM=1` 或 `BUDDHA_NO_DAEMON=1`。
+`index-rebuild` 會建立全文索引（`*-concord.bin`），並更新 `$BUDDHA_DIR/cache` 下的二進位標題索引快取（`*-index.bin`）、PHOTON 倒排索引／預正規化串流（`*-inv.bin`、`*-norm.bin`）與記憶體映射 Bloom 搜尋過濾器（`*-bloom.bin`）。如需除錯可設 `BUDDHA_DISABLE_CONCORD=1`、`BUDDHA_DISABLE_PHOTON=1`、`BUDDHA_DISABLE_BLOOM=1` 或 `BUDDHA_NO_DAEMON=1`。
 
 ## AI 代理使用模式
 
@@ -415,10 +467,10 @@ golden 輸出包含 CLI version，因此 release bump 時 `tasks/golden/*/versio
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # 建立 commit、push branch、建立 v0.7.0 tag、push tag、建立 GitHub Release
-scripts/release.sh 1.2.0 --push --tag --release --auto-notes
+scripts/release.sh 1.3.0 --push --tag --release --auto-notes
 
 # 使用 CHANGELOG 而非 GitHub generated notes
-scripts/release.sh 1.2.0 --push --tag --release
+scripts/release.sh 1.3.0 --push --tag --release
 ```
 
 注意：`scripts/release.sh` 只會明確 stage 並 commit 版本管理檔案；執行前仍請檢查 worktree 狀態。

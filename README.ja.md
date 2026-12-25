@@ -15,7 +15,7 @@
 | GRETIL / 梵文 TEI | install/init 後ローカル | タイトル検索、正規表現検索、TEI 取得 |
 | SARIT / TEI P5 | install/init 後ローカル | タイトル検索、正規表現検索、TEI 取得 |
 | MUKTABODHA / 梵文ライブラリ | install/init 後ローカル（`$BUDDHA_DIR/MUKTABODHA`） | タイトル検索、正規表現検索、text/XML 取得 |
-| RESEARCH / ローカル研究・ヨーガ/ヴェーダーンタ OA アーカイブ | install/init 後ローカル（`$BUDDHA_DIR/RESEARCH`） | コレクション別検索（`research-search --collection`）、`RS:...` 取得（`JOYS`, `ADVAITA_SHARADA`, `WISDOMLIB_YOGA`, `ARCHIVE_YOGA`、および任意の仏教学OAコレクション `OEAW`/`WSTB`/`BDK`/`84000`/`JGB`/`RET` 等） |
+| RESEARCH / ローカル研究・ヨーガ/ヴェーダーンタ OA アーカイブ | install/init 後ローカル（`$BUDDHA_DIR/RESEARCH`） | コレクション別検索（`research-search --collection`）、`RS:...` 取得（`JOYS`, `ADVAITA_SHARADA`, `WISDOMLIB_YOGA`, `ARCHIVE_YOGA`、および任意の仏教学OAコレクション `OEAW`/`WSTB`/`BDK`/`84000`/`JGB`/`RET`、J-STAGE の論文 `JSTAGE` 等） |
 | SHINZEN / 真言宗全書 TEI | `$BUDDHA_DIR/SHINZEN/kunten_tei_xml` 配下のローカルファイル | ページタイトル検索、行対応の正規表現検索、TEI/plain 取得 |
 | SHOKU_SHINZEN / 続真言宗全書 TEI | `$BUDDHA_DIR/SHOKU_SHINZEN/kunten_tei_xml` 配下のローカルファイル | 作品カタログ、頁検索、校訂適用済み plain 取得 |
 | KOBO_ZENSHU / 弘法大師全集（増補三版） TEI | `$BUDDHA_DIR/KOBO_ZENSHU/kunten_tei_xml` 配下のローカルファイル | SHINZEN と同じ |
@@ -28,8 +28,11 @@
 主な特徴:
 
 - テキストIDが分かっている場合は直接取得が最速です。
-- PHOTON 着想の階層検索アクセラレータ（転置索引 `*-inv.bin`、事前正規化ストリーム `*-norm.bin`、ゼロ正規表現 Indic `--loose` マッチャ、任意の常駐 `buddha daemon`）により、全8コーパス横断でも 5〜10ms 級のローカル検索と最大 17 倍高速な並列 `batch-search` を実現します。
+- 検索語は、改行・頁の変わり目・句読点・返り点をまたいでも、字体が違っても一致します。注や校異も検索でき、一致した場所の種類が結果に出ます。
+- 全文索引（`*-concord.bin`）により、通常の検索はコーパスごとに数ミリ秒から数十ミリ秒で返ります。
+- 全文索引がない環境では、従来の階層検索アクセラレータ（転置索引 `*-inv.bin`、事前正規化ストリーム `*-norm.bin`、正規表現を使わない Indic `--loose` マッチャ）を使います。常駐の `buddha daemon` は、どちらの索引も読み込んだまま待ちます。
 - `buddha outline <ID> --query <語句>` で章・巻構造と箇所別ヒット密度を確認してからピンポイントに `fetch` でき、`cbeta-search --sort smart` で校勘記のみの一致を下げつつ主要経論を上位に表示します。
+- `trace` は、文や段落の出典・引用・類似の箇所を、字句が少し違っていても探し出します。
 - 一度の `search` で導入済みのローカルコーパスをまとめて検索でき、引用は `verify` で本文と照らしてから使えます。
 - 検索結果には行アンカーと実行可能な `nextActions`（旧形式は `_meta.fetchSuggestions`）が含まれ、少ないトークンで続けて取得できます。
 - CBETA検索では新旧字体などの CJK 異体字を正規化し、現代表記でも本文に届きやすくしています。
@@ -85,6 +88,7 @@ unified MCP tools は既定で有効です（`BUDDHA_UNIFIED_TOOLS=0` で無効�
 | ツール | 用途 |
 |--------|------|
 | `search` | 全文検索。`source` を省くか `"local"` を渡すと、導入済みのローカルコーパスのうち検索語の字種に合うものを検索し、`source: "all"` で導入済みの全コーパスを検索します。コーパスを一つ指定する（`cbeta`、`tipitaka`、`gretil`、`sarit`、`muktabodha`、`shinzen`、`shoku_shinzen`、`kobo_zenshu`、`teihon_kobo_zenshu`）ことも、オンラインの `sat` / `jozen` を指定することもできます。`offset` で一致ファイルの続きを取り、`loose: true` でラテン文字のダイアクリティカルと大小文字を無視します |
+| `trace` | 文や段落の出典・引用・類似の箇所を探し、位置・類似度・時代・含まれる範囲とともに返します |
 | `fetch` | `id` で本文を取得します（`lb`、`lineNumber`、文字範囲なども指定可）。`ids` ではローカルの ID を最大10件まとめて取得でき、各 ID に `ID@lb` / `ID:行` で位置を付けられます（既定は1件2000字まで） |
 | `verify` | 引用を校訂後のローカル本文と照らし、`exact` / `variant` / `partial` / `not_found` と、位置・出典を返します |
 | `work_catalog` | `shinzen` / `shoku_shinzen` / `kobo_zenshu` / `teihon_kobo_zenshu` で書名・著者から作品を探し、`SZW` / `SKZW` / `KDZW` / `KDTW` と実行可能な次アクションを返します |
@@ -95,9 +99,9 @@ unified MCP tools は既定で有効です（`BUDDHA_UNIFIED_TOOLS=0` で無効�
 
 結果の本文（取得した本文や検索結果の一覧）は、`content` と `structuredContent.text` の両方に入ります。`structuredContent` だけをモデルに渡すクライアントでも本文を読めるようにするためです。`structuredContent` には状態・継続位置・出典・エラー・実行可能な `nextActions` も入ります。応答を小さくしたい場合は `BUDDHA_MCP_STRUCTURED_TEXT=0` で `structuredContent.text` を省けます。
 
-横断 `search` は字種でコーパスを選びます。漢字・かなの検索語は CBETA・SHINZEN・SHOKU_SHINZEN・KOBO_ZENSHU・TEIHON_KOBO_ZENSHU、ラテン文字の検索語（ダイアクリティカルの有無を問わない）は Tipitaka・GRETIL・SARIT・MUKTABODHA、両方を含む検索語は全部が対象です。コーパスごとに一致ファイルの総数と、全体の `maxResults` の範囲で先頭のヒットを返します。導入していないコーパスは `skipped` と示し、SAT・浄土宗全書・チベット語の検索は実行せず、次アクションとして案内します。
+横断 `search` は字種でコーパスを選びます。漢字・かなの検索語は CBETA・SHINZEN・SHOKU_SHINZEN・KOBO_ZENSHU・TEIHON_KOBO_ZENSHU（J-STAGE の論文を導入していれば RESEARCH も）、ラテン文字の検索語（ダイアクリティカルの有無を問わない）は Tipitaka・GRETIL・SARIT・MUKTABODHA・RESEARCH、両方を含む検索語は全部が対象です。コーパスごとに一致ファイルの総数と、全体の `maxResults` の範囲で先頭のヒットを返します。導入していないコーパスは `skipped` と示し、SAT・浄土宗全書・チベット語の検索は実行せず、次アクションとして案内します。
 
-`verify` は `fetch` と同じ校訂後の本文を読み、句読点や訓点などを飛ばして引用を句として照合します。`variant` では異なる字の組（例: 応/應）を示します。`lb` / `lineNumber` を指定し、その位置に引用がなければ `locationMismatch: true` と実際の位置を返します。一致した最長部分が2字以上かつ引用の半分以上なら `partial` としてその部分を返し、それに満たなければ `not_found` と検索の案内を返します。照合できるのはローカルのコーパスだけです。
+`verify` は `fetch` と同じ校訂後の本文を読み、句読点や訓点などを飛ばして引用を句として照合します。割注の中の句は、`--include-notes`（MCP では `includeNotes: true`）を付けると照合します。`variant` では異なる字の組（例: 応/應）を示します。`lb` / `lineNumber` を指定し、その位置に引用がなければ `locationMismatch: true` と実際の位置を返します。一致した最長部分が2字以上かつ引用の半分以上なら `partial` としてその部分を返し、それに満たなければ `not_found` と検索の案内を返します。照合できるのはローカルのコーパスだけです。引用がその文献と食い違うときは、該当箇所の実際の字句を `closestInText` に、その引用を含む別の文献を `elsewhere` に示します。頁をまたぐ引用には `spansPages` が付きます。
 
 `info` / `profile` は呼び出せますが、schema の token を減らし、誤ってベンチマークに使われないよう、既定の一覧からは隠しています。一覧に出す場合は `BUDDHA_MCP_DIAGNOSTIC_TOOLS=1` を設定します。ツール定義は上限付きの JSON Schema と read-only の annotation を持ちます。エージェント向けの1ページの使い方（`docs/buddha_system_prompt.txt`）は、`info` に `section: "system_prompt"` を渡すか、legacy の `buddha_system_prompt` ツールで取得できます。
 
@@ -119,6 +123,36 @@ buddha search dharma --source all --json
 ```
 
 コーパスごとに一致ファイル数、先頭のヒットとそのまま実行できる `fetch:` の行、次のページを取る `continue:` の命令が出ます。最後に、SAT・浄土宗全書・チベット語を別に検索するための命令が並びます。
+
+検索語は次のように書けます。
+
+| 書き方 | 意味 |
+|--------|------|
+| `六大無礙常瑜伽` | その語句。改行・句読点・字体の違いは問わない |
+| `阿字 本不生` | 両方の語が近くにある箇所。間隔は `--within` で変えられる（既定は30字） |
+| `大日經\|金剛頂經` | どちらかの語 |
+| `阿字 -本不生` | `阿字` があり、`本不生` がどこにも出てこない文献 |
+
+`--in` で範囲を絞り、`--sort` で並べ方を選びます。
+
+```bash
+buddha search 阿字本不生 --source cbeta --in 密教部 --sort date
+buddha search 菩提心 --source cbeta --in 不空 --in -T18
+buddha search 阿字 本不生 --source research --in 1990年代
+```
+
+`--in` に書けるのは、蔵や巻（`T`、`T18`、`X`）、経典番号（`T0848`）、部（`密教部`）、時代や訳者（`唐`、`不空`）、論文の年代（`1990年代`）、題名の一部です。先頭に `-` を付けると、その範囲を除きます。
+
+一致する箇所がないときは、近い箇所を `closest` として分けて示します。
+
+文の出典を探すときは `trace` を使います。
+
+```bash
+buddha trace "若人求佛慧 通達菩提心 父母所生身 即證大覺位"
+buddha trace "色不異空空不異色" --sort date --in T
+```
+
+`trace` は字句の近い順、同じくらいなら古い順に並べます。字句の近い箇所のうち最も古いものが一覧から漏れるときは、`Oldest close match`（JSON では `oldest`）として最後に添えます。
 
 引用する前に、本文と合っているかを確かめます。
 
@@ -216,7 +250,7 @@ buddha shoku-shinzen-fetch --id SKZW0001 --max-chars 2000 --json
 
 `--offset N`（MCP では `offset`、別名 `offs`）は、決まった順に並べた一致ファイルの先頭 N 件を飛ばします。ローカルの検索と pipeline は `totalFilesMatched` を返し、続きがあれば `nextOffset` と次の検索アクションも返します。`--text` では1行目が `6–10 of 2688 matching files shown; next: --offset 10` のようになります。総数以上の offset は、警告付きの空のページを返します。
 
-ふつうの検索語は、改行やタグをまたいで句として照合します。CBETA と活字叢書の4種（SHINZEN・SHOKU_SHINZEN・KOBO_ZENSHU・TEIHON_KOBO_ZENSHU）では `A|B` の形も同じです。それ以外の正規表現の記号を含む検索語は正規表現として扱い、1行の中でしか一致しません。応答の `_meta.queryMode`（`phrase`、`regex`、`loose`）で区別でき、正規表現のときは行をまたがない旨の警告が付きます。Tipitaka・GRETIL・SARIT・MUKTABODHA の検索は、合成形と分解形、`ṃ` と `ṁ` を同じ字として扱います。`--loose`（`gretil-pipeline` も対応、MCP では `loose: true`）を付けると、さらにダイアクリティカルと大小文字を無視し、Harvard-Kyoto 表記も受け付けます。たとえば `dharmakaya` で `dharmakāya` が見つかります。`--loose` と正規表現は併用できず、ASCII だけの検索語で0件のときは `--loose` での再検索を案内します。
+ふつうの検索語は、改行やタグをまたいで句として照合します。CBETA と活字叢書の4種（SHINZEN・SHOKU_SHINZEN・KOBO_ZENSHU・TEIHON_KOBO_ZENSHU）では `A|B` の形も同じです。それ以外の正規表現の記号を含む検索語は正規表現として扱います。全文索引があれば正規表現も改行をまたいで一致し、索引が無いときは1行の中だけで照合して、その旨の警告を付けます。どちらで検索したかは応答の `_meta.queryMode`（`phrase`、`regex`、`loose`）で分かります。Tipitaka・GRETIL・SARIT・MUKTABODHA の検索は、合成形と分解形、`ṃ` と `ṁ` を同じ字として扱います。`--loose`（`gretil-pipeline` も対応、MCP では `loose: true`）を付けると、さらにダイアクリティカルと大小文字を無視し、Harvard-Kyoto 表記も受け付けます。たとえば `dharmakaya` で `dharmakāya` が見つかります。`--loose` と正規表現は併用できず、ASCII だけの検索語で0件のときは `--loose` での再検索を案内します。
 
 活字叢書の4種（真言宗全書・続真言宗全書・弘法大師全集 増補三版・定本弘法大師全集）は、同じファイル配置と同じ命令（`shinzen-*`、`shoku-shinzen-*`、`kobo-zenshu-*`、`teihon-kobo-zenshu-*`）を使います。
 
@@ -240,6 +274,24 @@ SAT の `startid` は detail 取得用の `useid` であり、検索ヒット行
 
 Tibetan fetch はバックエンド依存です。Adarsha は `kdb + sutra/voltext + page` からページ本文を返せます。BUDA/BDRC は BDRC e-text chunk を優先し、制限時は BDRC snippet、さらに RDF/OpenPecha メタデータへ fallback します。
 
+大正蔵56〜84巻と J-STAGE の論文:
+
+CBETA は大正蔵の56〜84巻（日本撰述部）を収めていません。`sat-fetch` などで SAT から取得した本文がキャッシュにあれば、次のコマンドで `cbeta` の続きとして検索・取得・照合できるようになります。通信はしません。
+
+```bash
+scripts/import-sat-cache.py
+buddha index-rebuild --source cbeta
+buddha fetch T2428 --lb 0381c17 --text
+```
+
+手元に保存した J-STAGE の論文 PDF は、`scripts/import-jstage.py` で本文を取り出し、`$BUDDHA_DIR/RESEARCH/JSTAGE` に置くと `research` で検索できます。結果には著者・題名・掲載誌・頁を並べた出典が付きます。
+
+```bash
+scripts/import-jstage.py --archive <保存先> --out "$HOME/.buddha/RESEARCH/JSTAGE"
+buddha index-rebuild --source research
+buddha search 声字実相義 --source research --in JSTAGE
+```
+
 管理と発見:
 
 ```bash
@@ -254,7 +306,7 @@ buddha schema --command cbeta-fetch
 buddha version
 ```
 
-`index-rebuild` は `$BUDDHA_DIR/cache` 配下のバイナリタイトル索引（`*-index.bin`）、PHOTON 転置索引・事前正規化ストリーム（`*-inv.bin`・`*-norm.bin`）、およびメモリマップ Bloom 検索フィルタ（`*-bloom.bin`）もあわせて更新します。デバッグ等で無効化する場合は `BUDDHA_DISABLE_PHOTON=1`・`BUDDHA_DISABLE_BLOOM=1`、常駐デーモンを迂回する場合は `BUDDHA_NO_DAEMON=1` を指定してください。
+`index-rebuild` は `$BUDDHA_DIR/cache` 配下の全文索引（`*-concord.bin`）、バイナリタイトル索引（`*-index.bin`）、PHOTON 転置索引・事前正規化ストリーム（`*-inv.bin`・`*-norm.bin`）、およびメモリマップ Bloom 検索フィルタ（`*-bloom.bin`）もあわせて更新します。デバッグ等で無効化する場合は `BUDDHA_DISABLE_CONCORD=1`・`BUDDHA_DISABLE_PHOTON=1`・`BUDDHA_DISABLE_BLOOM=1`、常駐デーモンを経由しない場合は `BUDDHA_NO_DAEMON=1` を指定してください。
 
 ## AI エージェント向けの使い方
 
@@ -415,10 +467,10 @@ golden 出力には CLI version も含まれるため、release bump では `tas
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # commit、branch push、v0.7.0 tag、tag push、GitHub Release を作成
-scripts/release.sh 1.2.0 --push --tag --release --auto-notes
+scripts/release.sh 1.3.0 --push --tag --release --auto-notes
 
 # GitHub generated notes ではなく CHANGELOG を release notes に使う
-scripts/release.sh 1.2.0 --push --tag --release
+scripts/release.sh 1.3.0 --push --tag --release
 ```
 
 注意: `scripts/release.sh` はバージョン管理対象ファイルだけを明示的に stage して commit します。実行前に worktree の状態を確認してください。

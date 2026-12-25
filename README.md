@@ -15,7 +15,7 @@ Languages: English | [日本語](README.ja.md) | [繁體中文](README.zh-TW.md)
 | GRETIL / Sanskrit TEI | local after install/init | title search, regex search, TEI fetch |
 | SARIT / TEI P5 | local after install/init | title search, regex search, TEI fetch |
 | MUKTABODHA / Sanskrit library | local after install/init (`$BUDDHA_DIR/MUKTABODHA`) | title search, regex search, text/XML fetch |
-| RESEARCH / local OA research & Yoga/Vedanta archives | local after install/init (`$BUDDHA_DIR/RESEARCH`) | collection-filtered search (`research-search`), `RS:...` fetch (`JOYS`, `ADVAITA_SHARADA`, `WISDOMLIB_YOGA`, `ARCHIVE_YOGA`, plus optional Buddhist OA archives such as `OEAW`/`WSTB`/`BDK`/`84000`/`JGB`/`RET`) |
+| RESEARCH / local OA research & Yoga/Vedanta archives | local after install/init (`$BUDDHA_DIR/RESEARCH`) | collection-filtered search (`research-search`), `RS:...` fetch (`JOYS`, `ADVAITA_SHARADA`, `WISDOMLIB_YOGA`, `ARCHIVE_YOGA`, plus optional Buddhist OA archives such as `OEAW`/`WSTB`/`BDK`/`84000`/`JGB`/`RET`, and J-STAGE papers as `JSTAGE`) |
 | SHINZEN / 真言宗全書 TEI | local files under `$BUDDHA_DIR/SHINZEN/kunten_tei_xml` | page title search, line-aware regex search, TEI/plain fetch |
 | SHOKU_SHINZEN / 続真言宗全書 TEI | local files under `$BUDDHA_DIR/SHOKU_SHINZEN/kunten_tei_xml` | work catalog, page search, corrected plain-text fetch |
 | KOBO_ZENSHU / 弘法大師全集（増補三版） TEI | local files under `$BUDDHA_DIR/KOBO_ZENSHU/kunten_tei_xml` | same as SHINZEN |
@@ -28,8 +28,11 @@ Languages: English | [日本語](README.ja.md) | [繁體中文](README.zh-TW.md)
 Core strengths:
 
 - Direct ID fetch is the fastest path when the text ID is known.
-- PHOTON-inspired vertical acceleration (`*-inv.bin` inverted postings, `*-norm.bin` pre-normalized streams, zero-regex Indic `--loose` matching, and optional Unix-socket `buddha daemon`) enables sub-10ms local search and 17x faster multi-query `batch-search` across 4.5GB+ of corpora.
+- Queries match across line and page breaks, punctuation, reading aids and character variants. Notes and variant readings are searchable, and each hit says which part it came from.
+- A full-text index (`*-concord.bin`) answers everyday queries in a few to a few tens of milliseconds per corpus.
+- Without that index, the earlier accelerators are used (`*-inv.bin` inverted postings, `*-norm.bin` pre-normalized streams, zero-regex Indic `--loose` matching). The optional `buddha daemon` keeps either kind loaded.
 - Hierarchical `buddha outline <ID> --query <focus>` maps sutra chapters/headings and hit density before fetching passages, and `cbeta-search --sort smart` prioritizes primary sūtras over apparatus-only hits.
+- `trace` finds the source, quotations and parallels of a sentence or paragraph, even when the wording differs slightly.
 - One `search` covers every installed local corpus, and `verify` checks a quotation against the source before you cite it.
 - Search results include line anchors and executable `nextActions` (legacy `_meta.fetchSuggestions`) for low-token follow-up fetches.
 - CBETA search normalizes common old/new CJK variants so modern forms still find Taisho text.
@@ -85,6 +88,7 @@ Unified MCP tools are enabled by default (`BUDDHA_UNIFIED_TOOLS=0` disables them
 | Tool | Purpose |
 |------|---------|
 | `search` | Full-text search. Omit `source` (or pass `"local"`) to search the installed local corpora that match the query's script; `source: "all"` searches every installed local corpus. Also takes one corpus (`cbeta`, `tipitaka`, `gretil`, `sarit`, `muktabodha`, `shinzen`, `shoku_shinzen`, `kobo_zenshu`, `teihon_kobo_zenshu`) or the online `sat` / `jozen`. `offset` pages through matching files; `loose: true` ignores Latin diacritics and case |
+| `trace` | Find where a sentence or paragraph comes from: sources, quotations and parallels, with location, similarity, dynasty and the part covered |
 | `fetch` | Retrieve text by `id` (with `lb`, `lineNumber`, character range, etc.), or up to 10 local IDs at once as `ids`, each with an optional `ID@lb` / `ID:line` locator (2000 characters per item by default) |
 | `verify` | Check a quotation against the corrected local text; returns `exact` / `variant` / `partial` / `not_found`, the location and a citation |
 | `work_catalog` | Find works by title/author in `shinzen`, `shoku_shinzen`, `kobo_zenshu` or `teihon_kobo_zenshu`; returns `SZW`/`SKZW`/`KDZW`/`KDTW` entries and executable next actions |
@@ -95,9 +99,9 @@ Unified MCP tools are enabled by default (`BUDDHA_UNIFIED_TOOLS=0` disables them
 
 Results put the readable text (the passage or the hit list) in both `content` and `structuredContent.text`, so clients that pass only `structuredContent` to the model still see it. `structuredContent` also carries status, cursors, citations, errors and executable `nextActions`. Set `BUDDHA_MCP_STRUCTURED_TEXT=0` to drop the duplicate text and keep responses smaller.
 
-Cross-corpus `search` selects corpora by script: Han/kana queries search CBETA, SHINZEN, SHOKU_SHINZEN, KOBO_ZENSHU and TEIHON_KOBO_ZENSHU; Latin queries, with or without diacritics, search Tipitaka, GRETIL, SARIT and MUKTABODHA; mixed queries search both. Each corpus reports its total of matching files and its first hits within the overall `maxResults`. Corpora that are not installed are listed as `skipped`, and SAT, Jozen and Tibetan search are offered as next actions rather than queried.
+Cross-corpus `search` selects corpora by script: Han/kana queries search CBETA, SHINZEN, SHOKU_SHINZEN, KOBO_ZENSHU and TEIHON_KOBO_ZENSHU, plus RESEARCH when J-STAGE papers are installed; Latin queries, with or without diacritics, search Tipitaka, GRETIL, SARIT, MUKTABODHA and RESEARCH; mixed queries search both. Each corpus reports its total of matching files and its first hits within the overall `maxResults`. Corpora that are not installed are listed as `skipped`, and SAT, Jozen and Tibetan search are offered as next actions rather than queried.
 
-`verify` reads the same corrected text as `fetch` and matches the quote as a phrase, skipping punctuation and reading aids. `variant` lists the differing character pairs (for example 応/應). When a supplied `lb`/`lineNumber` does not contain the quote, the result carries `locationMismatch: true` and the actual location. `partial` returns the longest matching part when it is at least two characters and half the quote; anything weaker is `not_found` with search actions. Only local corpora can be verified.
+`verify` reads the same corrected text as `fetch` and matches the quote as a phrase, skipping punctuation and reading aids. Add `--include-notes` (`includeNotes: true` in MCP) to match quotes inside inline notes (割注). `variant` lists the differing character pairs (for example 応/應). When a supplied `lb`/`lineNumber` does not contain the quote, the result carries `locationMismatch: true` and the actual location. `partial` returns the longest matching part when it is at least two characters and half the quote; anything weaker is `not_found` with search actions. Only local corpora can be verified. When the quote differs from the text, `closestInText` gives the wording actually found there and `elsewhere` lists other texts that do contain it. `spansPages` marks a quote that continues onto the next page.
 
 `info` and `profile` remain callable diagnostics but are hidden from the default model tool list to save schema tokens and avoid accidental benchmarking. Set `BUDDHA_MCP_DIAGNOSTIC_TOOLS=1` to list them. Tool definitions use bounded JSON Schemas and read-only annotations. A one-page usage guide for agents (`docs/buddha_system_prompt.txt`) is returned by `info` with `section: "system_prompt"`, or by the legacy `buddha_system_prompt` tool.
 
@@ -119,6 +123,36 @@ buddha search dharma --source all --json
 ```
 
 Each corpus section shows its number of matching files, the first hits with a ready-to-run `fetch:` line, and a `continue:` command for the next page. The output ends with the commands for searching SAT, Jozen and the Tibetan corpora separately.
+
+Queries can be written as follows:
+
+| Query | Meaning |
+|-------|---------|
+| `六大無礙常瑜伽` | The phrase, regardless of line breaks, punctuation and character variants |
+| `阿字 本不生` | Both words near each other; set the distance with `--within` (default 30 characters) |
+| `大日經\|金剛頂經` | Either word |
+| `阿字 -本不生` | Texts that contain `阿字` and nowhere contain `本不生` |
+
+In Latin script, words separated by spaces are one phrase. Narrow the search with `--in` and choose the order with `--sort`:
+
+```bash
+buddha search 阿字本不生 --source cbeta --in 密教部 --sort date
+buddha search 菩提心 --source cbeta --in 不空 --in -T18
+buddha search 阿字 本不生 --source research --in 1990年代
+```
+
+`--in` takes a canon or volume (`T`, `T18`, `X`), a text number (`T0848`), a division (`密教部`), a dynasty or translator (`唐`, `不空`), a decade for papers (`1990年代`), or part of a title. A leading `-` excludes.
+
+When nothing matches as written, the nearest passages are listed separately as `closest`.
+
+Use `trace` to find where a sentence comes from:
+
+```bash
+buddha trace "若人求佛慧 通達菩提心 父母所生身 即證大覺位"
+buddha trace "色不異空空不異色" --sort date --in T
+```
+
+`trace` lists the closest wording first and, among equals, the oldest. If the oldest close match falls outside the list, it is added at the end as `Oldest close match` (`oldest` in JSON).
 
 Check a quotation before citing it:
 
@@ -216,7 +250,7 @@ buddha shoku-shinzen-fetch --id SKZW0001 --max-chars 2000 --json
 
 `--offset N` (MCP `offset`, alias `offs`) skips N matching files in a fixed order. Local searches and pipelines return `totalFilesMatched`, `nextOffset` and a continuation action while more files remain; with `--text` the first line reads `6–10 of 2688 matching files shown; next: --offset 10`. An offset at or beyond the total returns an empty page with a warning.
 
-Plain queries match as phrases across line breaks and markup; in CBETA and the four print collections (SHINZEN, SHOKU_SHINZEN, KOBO_ZENSHU, TEIHON_KOBO_ZENSHU) so do `A|B` alternatives. Other queries with regex syntax run as regular expressions, which match within one line only; the response reports `_meta.queryMode` (`phrase`, `regex` or `loose`) and warns about the line limit. Tipitaka, GRETIL, SARIT and MUKTABODHA searches treat NFC/NFD and `ṃ`/`ṁ` as equal; `--loose` (also `gretil-pipeline`, MCP `loose: true`) additionally ignores diacritics and case and accepts Harvard-Kyoto, so `dharmakaya` finds `dharmakāya`. Combining `--loose` with a regex is an argument error, and a zero-hit ASCII query suggests retrying with `--loose`.
+Plain queries match as phrases across line breaks and markup; in CBETA and the four print collections (SHINZEN, SHOKU_SHINZEN, KOBO_ZENSHU, TEIHON_KOBO_ZENSHU) so do `A|B` alternatives. Other queries with regex syntax run as regular expressions. With the full-text index they also match across line breaks; without it they match within one line only, and the response warns about that limit. `_meta.queryMode` reports the mode (`phrase`, `regex` or `loose`). Tipitaka, GRETIL, SARIT and MUKTABODHA searches treat NFC/NFD and `ṃ`/`ṁ` as equal; `--loose` (also `gretil-pipeline`, MCP `loose: true`) additionally ignores diacritics and case and accepts Harvard-Kyoto, so `dharmakaya` finds `dharmakāya`. Combining `--loose` with a regex is an argument error, and a zero-hit ASCII query suggests retrying with `--loose`.
 
 The four print collections share one layout and one set of commands (`shinzen-*`, `shoku-shinzen-*`, `kobo-zenshu-*`, `teihon-kobo-zenshu-*`):
 
@@ -240,6 +274,24 @@ SAT `startid` values are detail `useid`s for fetching the containing text/fascic
 
 Tibetan fetching is backend-dependent: Adarsha can return page text from `kdb + sutra/voltext + page`; BUDA/BDRC tries BDRC e-text chunks first, falls back to BDRC snippets, then RDF/OpenPecha metadata for restricted or scan-only records.
 
+Taishō vols. 56–84 and J-STAGE papers:
+
+CBETA does not include vols. 56–84 of the Taishō (works written in Japan). Text already fetched from SAT and kept in the cache can be turned into a continuation of `cbeta`, so the same search, fetch and verify commands work on it. Nothing is downloaded.
+
+```bash
+scripts/import-sat-cache.py
+buddha index-rebuild --source cbeta
+buddha fetch T2428 --lb 0381c17 --text
+```
+
+Papers saved from J-STAGE can be searched as part of `research`. `scripts/import-jstage.py` extracts their text, and results carry a citation with author, title, journal and printed page.
+
+```bash
+scripts/import-jstage.py --archive <archive> --out "$HOME/.buddha/RESEARCH/JSTAGE"
+buddha index-rebuild --source research
+buddha search 声字実相義 --source research --in JSTAGE
+```
+
 Admin and discovery:
 
 ```bash
@@ -254,7 +306,7 @@ buddha schema --command cbeta-fetch
 buddha version
 ```
 
-`index-rebuild` also updates the binary title-index sidecars (`*-index.bin`), PHOTON inverted/normalized accelerators (`*-inv.bin`, `*-norm.bin`), and memory-mapped Bloom search filters (`*-bloom.bin`) under `$BUDDHA_DIR/cache`. Set `BUDDHA_DISABLE_PHOTON=1` or `BUDDHA_DISABLE_BLOOM=1` to bypass accelerators for debugging, or `BUDDHA_NO_DAEMON=1` to bypass a running daemon.
+`index-rebuild` builds the full-text index (`*-concord.bin`) and updates the binary title-index sidecars (`*-index.bin`), PHOTON inverted/normalized accelerators (`*-inv.bin`, `*-norm.bin`), and memory-mapped Bloom search filters (`*-bloom.bin`) under `$BUDDHA_DIR/cache`. Set `BUDDHA_DISABLE_CONCORD=1`, `BUDDHA_DISABLE_PHOTON=1` or `BUDDHA_DISABLE_BLOOM=1` to bypass accelerators for debugging, or `BUDDHA_NO_DAEMON=1` to bypass a running daemon.
 
 ## Agent Usage Pattern
 
@@ -415,10 +467,10 @@ Release helper:
 scripts/release.sh --patch --dry-run --no-fmt --no-test
 
 # Create commit, push branch, create v0.7.0 tag, push tag, create GitHub Release with generated notes
-scripts/release.sh 1.2.0 --push --tag --release --auto-notes
+scripts/release.sh 1.3.0 --push --tag --release --auto-notes
 
 # Use CHANGELOG notes instead of GitHub generated notes
-scripts/release.sh 1.2.0 --push --tag --release
+scripts/release.sh 1.3.0 --push --tag --release
 ```
 
 Important: `scripts/release.sh` runs `git add -A` and commits. Review the working tree before using it, especially when unrelated changes are present.
